@@ -890,8 +890,10 @@ struct I2sOpusAudioPort::Impl {
   }
 
   i2s_chan_config_t channelConfig(int port) const {
-    i2s_chan_config_t result = I2S_CHANNEL_DEFAULT_CONFIG(
-        static_cast<i2s_port_t>(port), I2S_ROLE_MASTER);
+    const auto channelId =
+        static_cast<decltype(i2s_chan_config_t{}.id)>(port);
+    i2s_chan_config_t result =
+        I2S_CHANNEL_DEFAULT_CONFIG(channelId, I2S_ROLE_MASTER);
     result.dma_desc_num = config.dmaDescriptorCount;
     result.dma_frame_num = config.dmaFrames;
     result.auto_clear_after_cb = true;
