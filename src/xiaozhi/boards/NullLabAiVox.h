@@ -5,7 +5,9 @@
 // examples/ai_vox_board/ai_vox_board/main.cpp at commit 15587297fc94.
 
 #define XIAOZHI_AUDIO_PROFILE XIAOZHI_AUDIO_PROFILE_I2S_SIMPLEX
+#ifndef XIAOZHI_AUDIO_ENABLE_WAKE_ESP_SR
 #define XIAOZHI_AUDIO_ENABLE_WAKE_ESP_SR 1
+#endif
 
 // Direct-I2S speaker amplifier. The reference firmware uses I2S1, 32-bit
 // Philips slots, and drives both slot masks from a mono PCM stream.

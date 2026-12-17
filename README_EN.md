@@ -5,6 +5,42 @@ English | [简体中文](README.md)
 This is an Arduino implementation of the Xiaozhi project.
 Rather than copying the entire original ESP-IDF project into Arduino, it retains the protocols and state-management logic required for voice sessions while turning display, board, and algorithm implementations into optional adaptation layers.
 
+## 2.7.1 asynchronous connections and memory
+
+Client applies `ClientConfig::handshake_timeout_ms` independently to asynchronous transport opening and the server hello. Each phase defaults to 10 seconds. A timeout closes the session and returns Client to idle. An underlying blocking call may finish later, but its stale result is discarded. Set `AsyncTransportConfig::reconnect_after_disconnect = false` to wait for a fresh wake after the peer ends the session.
+
+On ESP32, set `AsyncTransportConfig::prefer_psram_payloads = true` to reserve audio payload slots in PSRAM and leave internal memory for TLS. This option defaults to false. Allocation falls back to the regular heap when external memory is unavailable.
+
+Boards with PSRAM and FreeRTOS external stack support can also set `processingStacksInPsram = true` in the I2S audio configuration to place the input and Opus worker stacks in PSRAM. The option defaults to false. If an external stack allocation fails, audio startup fails.
+
+## 2.6.0 optional performance profiles
+
+Existing constructors keep the standard defaults. Select one `xiaozhi::PerformanceProfile` value and use it throughout the application. After setting the hardware rate, call `xiaozhi::tuneAudio(audioConfig, mode)`. Construct the assistant with `xiaozhi::Assistant assistant(xiaozhi::transportFor(mode))` and call `xiaozhi::tuneAssistant(config, mode)` before begin.
+
+| Profile | Audio sends per cycle | RX / TX slots | Uplink packets | Playback tail |
+|---|---:|---:|---:|---:|
+| Standard | 1 | 2 / 4 | 40 | 100 ms |
+| LowLatency | 2 | 4 / 12 | 8 | 55 ms |
+| Performance | 4 | 6 / 24 | 20 | 65 ms |
+
+Standard leaves supplied settings unchanged. The other profiles prefetch the WebSocket hostname and assume one Opus packet of at most 1275 bytes per frame. Adjust client, transport and decoder limits together for custom servers. Keep the tail longer than the DMA backlog and acoustic decay.
+
+Call `audio.armLocalStart()` only immediately before a user-initiated toggle from Idle. Capture stays local until listening starts. Canceling invalidates the staged frames. At 60 ms per packet the two tuned profiles retain 480 ms and 1200 ms. Use `audio.setOutputPercent(60)` for linear amplitude, `audio.pipelineStats()` for audio counters and `assistant.transportStats()` for network metrics. PCM pointers are borrowed only during the callback. Keep audio callbacks short and nonblocking.
+
+Enable both `enableSpeechConditioning` and `adaptiveSpeechGate` for the optional RMS noise gate. The server still controls endpointing. Use shorter frames only with a compatible server. The bundled Opus library contains ESP32-S3 and ESP32-P4 archives. The application owns the board-specific Wi-Fi transport, display and sleep policy.
+
+## 2.5.2: complete asynchronous voice example
+
+Start with [CompleteAssistant](examples/CompleteAssistant/README.md). It includes ES8311 capture, Opus encoding/decoding, TTS playback, official provisioning and activation, reconnects, button/serial interruption, an MCP GPIO tool, and bounded logging/statistics. Select ESP32-S3 Basic, enable the appropriate PSRAM, choose an application partition of at least 3 MB, and copy `Secrets.example.h` to `Secrets.h` with your Wi-Fi credentials. Display libraries and wake models are optional.
+
+`Assistant` owns the transports, Client and Runtime. `begin()` accepts background startup; `loop()` dispatches a bounded number of application callbacks; `request*()` submits controls without network waits. Wi-Fi, SNTP, HTTP/TLS, activation polling and audio initialization run on workers. A local plain `ws://` server needs no NTP or internet connection. Use one application task for begin/end/loop and keep MCP handlers bounded. `startup()` is a synchronized snapshot; `stage()` and `ready()` are atomic reads. Shutdown supports `end(0)` retries while retaining resources until workers finish.
+
+The reference is [upstream main e076ac4, 2026-10-13](https://github.com/78/xiaozhi-esp32/commit/e076ac496e2d93dc3a2308a0491d745afe9489ab), checked against the application, state machine, WebSocket, MCP and audio sources. Updates include string `maxLength`, MCP initialization capability hooks and bounded notification URL/subtitle events. HTTP/Ogg notification playback, MQTT/UDP and dynamic glyph rendering remain extension responsibilities; hello advertises `glyph_push=false`.
+
+Control JSON avoids a DOM; state dispatch reuses listener snapshots; raw event JSON capacity is reserved only when requested (about 8 KiB less with default four slots). Equal-rate playback bypasses resampling, and integer downsampling skips a zero-weight FIR fetch: a 60 ms 48-to-16 kHz frame uses 960 rather than 1920 FIR fetches with identical PCM. This is a measured operation-count reduction, not an overall speed claim. The complete example uses a 1200 ms downlink backlog limit and disables synchronous periodic audio logs.
+
+Portable C++17 regressions are in `tests/host`: configure with `cmake -S tests -B .build/host -DARDUINOJSON_INCLUDE_DIR=<ArduinoJson/src>`, build with `cmake --build .build/host --config Release`, and run `ctest --test-dir .build/host -C Release --output-on-failure`. Windows can also use `tests/run-host.ps1 -ArduinoJsonInclude <ArduinoJson/src> -Compiler <g++-or-zig-path>`. Executed probes cover both C++ new and ArduinoJson malloc/realloc: 8000 control messages and 8000 state transitions each performed zero heap allocations. Capture, acoustic quality, DMA cancellation latency, WakeNet/AEC and network recovery still require physical hardware validation.
+
 ## Design Goals
 
 - Maintain compatibility with the Xiaozhi WebSocket protocol v1/v2/v3, Opus frame formats, session state, and MCP JSON-RPC.
@@ -198,7 +234,9 @@ table. Both use the official provisioning service. Copy each example's
 Without that file, the examples automatically cycle all 21 emotions offline so
 the screen and animation path can be tested first.
 
-## Minimal Usage
+## Low-level usage (synchronous initialization)
+
+The following shows manual assembly. `ArduinoOfficialService::configure()` is synchronous and should run on your own startup task. Use `Assistant` / `CompleteAssistant` above when application work must continue throughout startup.
 
 ```cpp
 #include <Xiaozhi.h>

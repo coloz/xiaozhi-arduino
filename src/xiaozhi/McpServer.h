@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <variant>
@@ -29,15 +30,20 @@ struct McpProperty {
     bool has_range = false;
     int32_t minimum = 0;
     int32_t maximum = 0;
+    bool has_max_length = false;
+    size_t maximum_length = 0;
 
     static McpProperty Boolean(const std::string& name);
     static McpProperty Boolean(const std::string& name, bool default_value);
     static McpProperty Integer(const std::string& name);
     static McpProperty Integer(const std::string& name, int32_t minimum, int32_t maximum);
-    static McpProperty Integer(const std::string& name, int32_t default_value,
-                               int32_t minimum, int32_t maximum);
+    static McpProperty Integer(const std::string& name, int32_t default_value, int32_t minimum,
+                               int32_t maximum);
     static McpProperty String(const std::string& name);
     static McpProperty String(const std::string& name, const std::string& default_value);
+    // Like the reference firmware, this limit counts UTF-8 bytes. Validation
+    // happens before copying a network string into the argument container.
+    McpProperty& setMaxLength(size_t bytes);
 };
 
 class McpArguments {
@@ -86,6 +92,10 @@ private:
 // an acceptance result instead of waiting for HTTP, motion, or display I/O.
 using McpHandler = std::function<McpResult(const McpArguments& arguments)>;
 using McpUserToolAuthorizer = std::function<bool(const std::string& tool_name)>;
+// Receives validated initialize.params.capabilities on the Client owner task.
+// The object is borrowed only during the callback; copy fields you retain.
+// Camera ports can consume the upstream vision.url / vision.token extension.
+using McpCapabilitiesHandler = std::function<void(JsonObjectConst capabilities)>;
 
 struct McpTool {
     std::string name;
@@ -98,7 +108,7 @@ struct McpTool {
 class McpServer {
 public:
     explicit McpServer(std::string server_name = "xiaozhi-arduino",
-                       std::string server_version = "2.4.0");
+                       std::string server_version = "2.7.1");
 
     bool addTool(McpTool tool, std::string* error = nullptr);
     bool removeTool(const std::string& name);
@@ -110,24 +120,26 @@ public:
     // user_only tools are denied unless this callback is installed and returns true.
     // A UI can use it to require a local confirmation before a dangerous operation.
     void setUserToolAuthorizer(McpUserToolAuthorizer authorizer);
+    void setCapabilitiesHandler(McpCapabilitiesHandler handler);
 
-    bool handle(const uint8_t* data, size_t size, std::string& response,
-                std::string& error) const;
+    bool handle(const uint8_t* data, size_t size, std::string& response, std::string& error) const;
     // Process an object already parsed by the Xiaozhi envelope parser. This
     // avoids serializing and parsing the MCP payload a second time.
-    bool handle(JsonObjectConst request, std::string& response,
-                std::string& error) const;
+    bool handle(JsonObjectConst request, std::string& response, std::string& error) const;
     bool handle(const std::string& message, std::string& response, std::string& error) const {
         return handle(reinterpret_cast<const uint8_t*>(message.data()), message.size(), response,
                       error);
     }
 
 private:
-    std::vector<McpTool> tools_;
+    // Stable ownership allows a handler/authorizer to remove its own tool
+    // without copying the complete schema on every call.
+    std::vector<std::shared_ptr<const McpTool>> tools_;
     std::string server_name_;
     std::string server_version_;
     size_t max_response_bytes_ = 8000;
     McpUserToolAuthorizer user_tool_authorizer_;
+    McpCapabilitiesHandler capabilities_handler_;
 };
 
 }  // namespace xiaozhi

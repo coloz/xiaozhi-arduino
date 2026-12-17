@@ -473,6 +473,8 @@ private:
             event.emotion.clear();
             event.json.clear();
             event.emotion_type = Emotion::Unknown;
+            event.audio_url.clear();
+            event.subtitles.clear();
         }
     };
 
@@ -668,6 +670,9 @@ private:
                config.maximum_audio_callback_bytes <= 8192 &&
                config.maximum_error_message_bytes > 0 &&
                config.maximum_error_message_bytes <= 2048 &&
+               config.maximum_notification_url_bytes <= 2048 &&
+               config.maximum_notification_subtitles <= 64 &&
+               config.maximum_notification_text_bytes <= 16384 &&
                (!config.playback_watchdog.enabled ||
                 (config.playback_watchdog.first_audio_timeout_ms > 0 &&
                  config.playback_watchdog.first_audio_timeout_ms <= 3600000 &&
@@ -716,7 +721,11 @@ private:
                 event.status.reserve(runtime_config_.maximum_event_status_bytes);
                 event.emotion.reserve(
                     runtime_config_.maximum_event_emotion_bytes);
-                event.json.reserve(runtime_config_.maximum_event_json_bytes);
+                if (client_config_.include_raw_event_json) {
+                    event.json.reserve(std::min(
+                        runtime_config_.maximum_event_json_bytes,
+                        client_config_.maximum_raw_event_json_bytes));
+                }
             }
         }
         if (user_callbacks_.on_audio) {
@@ -763,9 +772,20 @@ private:
                         runtime_config_.maximum_event_status_bytes ||
                     event.emotion.size() >
                         runtime_config_.maximum_event_emotion_bytes ||
-                    event.json.size() > runtime_config_.maximum_event_json_bytes) {
+                    event.json.size() > runtime_config_.maximum_event_json_bytes ||
+                    event.audio_url.size() > runtime_config_.maximum_notification_url_bytes ||
+                    event.subtitles.size() > runtime_config_.maximum_notification_subtitles) {
                     recordCallbackDrop(CallbackType::Event);
                     return;
+                }
+                size_t subtitle_bytes = 0;
+                for (const auto& subtitle : event.subtitles) {
+                    if (subtitle.text.size() >
+                        runtime_config_.maximum_notification_text_bytes - subtitle_bytes) {
+                        recordCallbackDrop(CallbackType::Event);
+                        return;
+                    }
+                    subtitle_bytes += subtitle.text.size();
                 }
                 CallbackMessage message;
                 message.type = CallbackType::Event;
@@ -783,6 +803,8 @@ private:
                 slot->event.emotion.assign(event.emotion.data(), event.emotion.size());
                 slot->event.json.assign(event.json.data(), event.json.size());
                 slot->event.emotion_type = event.emotion_type;
+                slot->event.audio_url = event.audio_url;
+                slot->event.subtitles = event.subtitles;
                 enqueueCallback(message);
             };
         }

@@ -1,8 +1,10 @@
 #pragma once
 
 #include "I2sOpusAudioPort.h"
+#include "detail/AudioBufferHelpers.h"
 
 #include <Arduino.h>
+#include <esp_heap_caps.h>
 #include <driver/i2s_std.h>
 #include <soc/soc_caps.h>
 #if XIAOZHI_AUDIO_ENABLE_INPUT_I2S_PDM
@@ -13,7 +15,6 @@
 #endif
 #if XIAOZHI_AUDIO_ENABLE_WAKE_ESP_SR
 #include <esp_afe_sr_models.h>
-#include <esp_heap_caps.h>
 #include <esp_wn_iface.h>
 #include <esp_wn_models.h>
 #include <model_path.h>
@@ -40,85 +41,6 @@
 #include <vector>
 
 namespace i2s_opus_detail {
-
-// Runtime-sized, allocation-free-after-reset FIFO. Audio queue capacities are
-// configuration values, so a vector-backed ring keeps that flexibility while
-// avoiding std::deque node churn in the packet hot paths.
-template <typename T>
-class FixedRingQueue {
- public:
-  class ConstIterator {
-   public:
-    ConstIterator(const FixedRingQueue* queue, size_t offset)
-        : queue_(queue), offset_(offset) {}
-    const T& operator*() const {
-      return queue_->slots_[(queue_->head_ + offset_) % queue_->slots_.size()];
-    }
-    ConstIterator& operator++() {
-      ++offset_;
-      return *this;
-    }
-    bool operator!=(const ConstIterator& other) const {
-      return queue_ != other.queue_ || offset_ != other.offset_;
-    }
-
-   private:
-    const FixedRingQueue* queue_;
-    size_t offset_;
-  };
-
-  void reset(size_t capacity) {
-    std::vector<T> fresh(capacity);
-    slots_.swap(fresh);
-    head_ = 0;
-    count_ = 0;
-  }
-
-  void release() {
-    std::vector<T>().swap(slots_);
-    head_ = 0;
-    count_ = 0;
-  }
-
-  void clear() {
-    while (!empty()) {
-      pop_front();
-    }
-    head_ = 0;
-  }
-
-  bool push_back(T&& value) {
-    if (count_ >= slots_.size()) {
-      return false;
-    }
-    const size_t tail = (head_ + count_) % slots_.size();
-    slots_[tail] = std::move(value);
-    ++count_;
-    return true;
-  }
-
-  void pop_front() {
-    if (empty()) {
-      return;
-    }
-    slots_[head_] = T{};
-    head_ = (head_ + 1) % slots_.size();
-    --count_;
-  }
-
-  T& front() { return slots_[head_]; }
-  const T& front() const { return slots_[head_]; }
-  bool empty() const { return count_ == 0; }
-  size_t size() const { return count_; }
-  size_t capacity() const { return slots_.size(); }
-  ConstIterator begin() const { return ConstIterator(this, 0); }
-  ConstIterator end() const { return ConstIterator(this, count_); }
-
- private:
-  std::vector<T> slots_;
-  size_t head_ = 0;
-  size_t count_ = 0;
-};
 
 esp_opus_enc_frame_duration_t encoderDuration(uint16_t durationMs) {
   switch (durationMs) {
@@ -280,6 +202,13 @@ struct I2sOpusAudioPort::Impl {
   Uplink uplink;
   bool started = false;
   std::atomic<bool> captureEnabled{false};
+  std::atomic<uint32_t> armedAt{0};
+  bool holdingUplink = false; // Client owner task only
+  std::atomic<bool> flushInput{false};
+  std::atomic<uint32_t> staged{0}, sent{0};
+  std::atomic<int> targetGain{32768};
+  int currentGain = 32768; // output worker only
+  std::vector<int16_t> scaledPcm;
   std::atomic<bool> captureResetRequested{true};
   std::atomic<uint32_t> captureGeneration{1};
 
@@ -351,6 +280,7 @@ struct I2sOpusAudioPort::Impl {
   std::atomic<uint32_t> latestCaptureRawRms{0};
   std::atomic<uint32_t> latestCaptureOpusBytes{0};
   bool speechGateOpen = false;
+  i2s_opus_detail::NoiseFloor noiseFloor;
   uint8_t speechStartPackets = 0;
   uint16_t speechHoldPackets = 0;
   std::atomic<uint32_t> playedPackets{0};
@@ -891,7 +821,7 @@ struct I2sOpusAudioPort::Impl {
 
   i2s_chan_config_t channelConfig(int port) const {
     i2s_chan_config_t result = I2S_CHANNEL_DEFAULT_CONFIG(
-        static_cast<i2s_port_t>(port), I2S_ROLE_MASTER);
+        static_cast<decltype(i2s_chan_config_t{}.id)>(port), I2S_ROLE_MASTER);
     result.dma_desc_num = config.dmaDescriptorCount;
     result.dma_frame_num = config.dmaFrames;
     result.auto_clear_after_cb = true;
@@ -1037,11 +967,11 @@ struct I2sOpusAudioPort::Impl {
   bool setEs8311MicrophoneGain(float gainDb) {
     if (activeMicrophoneGainDb.load() == gainDb) { return true; }
     if (codec->set_mic_gain(codec, gainDb) != ESP_CODEC_DEV_OK) {
-      Serial.println("[audio] ES8311 microphone gain change failed");
       return false;
     }
     activeMicrophoneGainDb.store(gainDb);
-    Serial.printf("[audio] ES8311 microphone gain=%.0f dB\n", gainDb);
+    // Runtime gain changes run on audio_output. Its mute deadline must not
+    // depend on USB CDC draining; wakeStats() exposes the current gain.
     return true;
   }
 #endif
@@ -1503,7 +1433,8 @@ struct I2sOpusAudioPort::Impl {
       wakeAfe->disable_aec(wakeAfeData);
     }
     wakeAecActive.store(enabled);
-    Serial.printf("[wake] AEC %s\n", enabled ? "on" : "off");
+    // AFE fetch owns this transition. wakeStats() reports it without a USB
+    // serial write that could stall the shared microphone stream.
   }
 
   void wakeAfeFetchLoop() {
@@ -1916,6 +1847,27 @@ struct I2sOpusAudioPort::Impl {
     static_cast<Impl*>(context)->outputLoop();
   }
 
+  BaseType_t createProcessingTask(TaskFunction_t entry, const char* name,
+                                  uint32_t bytes, UBaseType_t priority, TaskHandle_t* task) {
+#if defined(CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM) && CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+    if (config.processingStacksInPsram) {
+      return xTaskCreateWithCaps(entry, name, bytes, this, priority, task,
+                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+#endif
+    return xTaskCreate(entry, name, bytes, this, priority, task);
+  }
+
+  void deleteProcessingTask(TaskHandle_t task) {
+#if defined(CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM) && CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+    if (config.processingStacksInPsram) {
+      vTaskDeleteWithCaps(task);
+      return;
+    }
+#endif
+    vTaskDelete(task);
+  }
+
   bool startWorkers() {
     queueMutex = xSemaphoreCreateMutex();
     if (queueMutex == nullptr) {
@@ -1932,16 +1884,16 @@ struct I2sOpusAudioPort::Impl {
       return false;
     }
     decoderTaskExited.store(false);
-    if (xTaskCreate(decoderTaskEntry, "opus_codec", config.decoderTaskStackBytes,
-                    this, config.decoderTaskPriority, &decoderTask) != pdPASS) {
+    if (createProcessingTask(decoderTaskEntry, "opus_codec", config.decoderTaskStackBytes,
+                             config.decoderTaskPriority, &decoderTask) != pdPASS) {
       decoderTaskExited.store(true);
       Serial.println("[audio] failed to create Opus codec task");
       stopWorkers();
       return false;
     }
     inputTaskExited.store(false);
-    if (xTaskCreate(inputTaskEntry, "audio_input", config.inputTaskStackBytes,
-                    this, config.inputTaskPriority, &inputTask) != pdPASS) {
+    if (createProcessingTask(inputTaskEntry, "audio_input", config.inputTaskStackBytes,
+                             config.inputTaskPriority, &inputTask) != pdPASS) {
       inputTaskExited.store(true);
       Serial.println("[audio] failed to create input task");
       stopWorkers();
@@ -1997,10 +1949,10 @@ struct I2sOpusAudioPort::Impl {
       delay(10);
     }
     if (inputTask != nullptr) {
-      vTaskDelete(inputTask);
+      deleteProcessingTask(inputTask);
     }
     if (decoderTask != nullptr) {
-      vTaskDelete(decoderTask);
+      deleteProcessingTask(decoderTask);
     }
     if (outputTask != nullptr) {
       vTaskDelete(outputTask);
@@ -2021,6 +1973,22 @@ struct I2sOpusAudioPort::Impl {
   void inputLoop() {
     while (workersRunning.load()) {
       if (!captureEnabled.load()) {
+        if (config.idleInput && config.idleInputEnabled()) {
+          const auto gen = captureGeneration.load();
+          if (xSemaphoreTake(rxMutex, pdMS_TO_TICKS(25)) == pdTRUE) {
+            size_t count = 0;
+            const auto result = readCaptureSamples(readBuffer.data(), readBuffer.size(), count, 20);
+            xSemaphoreGive(rxMutex);
+            if (result != ESP_OK && result != ESP_ERR_TIMEOUT) {
+              ++inputErrors;
+              vTaskDelay(pdMS_TO_TICKS(5));
+            } else if (count >= inputChannels && !captureEnabled.load() &&
+                       gen == captureGeneration.load() && config.idleInputEnabled()) {
+              config.idleInput(readBuffer.data(), count / inputChannels, inputChannels);
+            }
+          }
+          continue;
+        }
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
         continue;
       }
@@ -2032,6 +2000,7 @@ struct I2sOpusAudioPort::Impl {
       if (captureResetRequested.exchange(false)) {
         capturedSamples = 0;
         speechGateOpen = false;
+        noiseFloor = {};
         speechStartPackets = 0;
         speechHoldPackets = 0;
         captureResampler.initialized = false;
@@ -2196,13 +2165,24 @@ struct I2sOpusAudioPort::Impl {
         playbackIdleEventPublished = true;
         notifyAudioEvent();
       }
-      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+      // Wake exactly at the acoustic tail deadline, even when no further
+      // packets arrive. Keep the normal 20 ms cadence for the mute timer.
+      uint32_t waitMs = 20;
+      if (drained && !playbackIdleEventPublished) {
+        const uint32_t age = millis() - lastPlaybackWriteMs.load();
+        waitMs = age >= config.playbackIdleDelayMs ? 1 :
+            std::min<uint32_t>(20, config.playbackIdleDelayMs + 1 - age);
+      }
+      ulTaskNotifyTake(pdTRUE, std::max<TickType_t>(1, pdMS_TO_TICKS(waitMs)));
     }
     outputTaskExited.store(true);
     vTaskSuspend(nullptr);
   }
 
   void stop() {
+    holdingUplink = false;
+    armedAt.store(0);
+    flushInput.store(false);
     captureEnabled.store(false);
     captureGeneration.fetch_add(1);
     wakeEnablePendingAfterPlayback = false;
@@ -2263,6 +2243,7 @@ struct I2sOpusAudioPort::Impl {
     releaseVector(readBuffer);
     releaseVector(readBuffer32);
     releaseVector(writeBuffer32);
+    releaseVector(scaledPcm);
     releaseVector(decodeScratch);
     std::vector<uint8_t>().swap(encoderScratch);
     releaseVector(wakeCaptured);
@@ -2300,6 +2281,15 @@ struct I2sOpusAudioPort::Impl {
       }
     }
     selectedChannel = channel == 0 ? 'L' : 'R';
+    // Hardware and capture rates are fixed for this session. No FIR,
+    // phase accumulator or interpolation state is needed at equal rates.
+    if (sourceFrames && sourceFrames == output.size() &&
+        inputSampleRate() == captureFormat.sample_rate) {
+      const auto energy = i2s_opus_detail::extractMono(interleaved+channel,
+          inputChannels,output.data(),sourceFrames,collectMetrics,peak);
+      rms = collectMetrics ? uint32_t(std::sqrt(double(energy)/sourceFrames)) : 0;
+      return;
+    }
     if (!resampler.initialized || resampler.channel != selectedChannel) {
       resampler.history.fill(interleaved[channel]);
       resampler.channel = selectedChannel;
@@ -2355,8 +2345,9 @@ struct I2sOpusAudioPort::Impl {
     for (size_t index = 0; index < output.size(); ++index, phase += phaseStep) {
       const size_t current = std::min<size_t>(phase >> 32, sourceFrames - 1);
       const uint32_t fraction = static_cast<uint32_t>(phase);
-      int32_t sample = sampleAt(current);
+      int32_t sample;
       if (upsample) {
+        sample = sampleAt(current);
         // Forward interpolation needs the first sample of the next I2S block
         // for the final fractional output. Use a one-input-sample causal delay
         // instead, interpolating previous -> current across every boundary.
@@ -2366,10 +2357,10 @@ struct I2sOpusAudioPort::Impl {
         sample = previous + static_cast<int32_t>(
             (static_cast<int64_t>(sample - previous) * fraction) >> 32);
       } else {
-        const size_t next = std::min(current + 1, sourceFrames - 1);
-        const int32_t nextSample = sampleAt(next);
-        sample += static_cast<int32_t>(
-            (static_cast<int64_t>(nextSample - sample) * fraction) >> 32);
+        // At integral phases, even an unused next-sample fetch costs a full
+        // 15-tap FIR. The helper preserves PCM bit for bit and skips that work.
+        sample = i2s_opus_detail::downsampleAt(
+            current, sourceFrames - 1, fraction, sampleAt);
       }
       output[index] = static_cast<int16_t>(sample);
       if (collectMetrics) {
@@ -2409,17 +2400,19 @@ struct I2sOpusAudioPort::Impl {
       return 1.0f;
     }
 
+    const uint32_t gate = config.adaptiveSpeechGate ?
+        noiseFloor.update(rawRms, config.speechGateRms, speechGateOpen) : config.speechGateRms;
     const uint16_t holdPackets = std::max<uint16_t>(
         1, (config.speechHoldMs + captureFormat.frame_duration_ms - 1) /
                captureFormat.frame_duration_ms);
     if (speechGateOpen) {
-      if (rawRms >= config.speechGateRms) {
+      if (rawRms >= gate) {
         speechHoldPackets = holdPackets;
       } else if (speechHoldPackets > 0 && --speechHoldPackets == 0) {
         speechGateOpen = false;
         speechStartPackets = 0;
       }
-    } else if (rawRms >= config.speechGateRms) {
+    } else if (rawRms >= gate) {
       speechStartPackets = std::min<uint8_t>(
           config.speechStartPackets, speechStartPackets + 1);
       if (speechStartPackets >= config.speechStartPackets) {
@@ -2489,6 +2482,7 @@ struct I2sOpusAudioPort::Impl {
                     captureResampler, chunk.channel, chunk.peak, chunk.rms);
     chunk.rawRms = chunk.rms;
     chunk.gain = conditionSpeech(chunk.pcm, chunk.rawRms, chunk.peak, chunk.rms);
+    if (config.captureLevel) config.captureLevel(chunk.peak,chunk.rms);
     chunk.gateOpen = speechGateOpen;
 
     bool queued = false;
@@ -2544,6 +2538,7 @@ struct I2sOpusAudioPort::Impl {
     packet.generation = capture.generation;
 
     esp_audio_enc_in_frame_t input{};
+    if (config.capturePcm) config.capturePcm(capture.pcm.data(), capture.pcm.size());
     input.buffer = reinterpret_cast<uint8_t*>(capture.pcm.data());
     input.len = static_cast<uint32_t>(capture.pcm.size() * sizeof(int16_t));
     esp_audio_enc_out_frame_t output{};
@@ -2649,6 +2644,14 @@ struct I2sOpusAudioPort::Impl {
       return;
     }
     size_t samplesRead = 0;
+    // Discard DMA residue from before the explicit tap. Never wait here.
+    if (generation == captureGeneration.load() && flushInput.exchange(false)) {
+      for (unsigned i=0; i<config.dmaDescriptorCount; ++i) {
+        size_t discarded=0;
+        if (readCaptureSamples(readBuffer.data(),readBuffer.size(),discarded,0)!=ESP_OK ||
+            !discarded) break;
+      }
+    }
     const esp_err_t result = readCaptureSamples(
         readBuffer.data(), readBuffer.size(), samplesRead, 20);
     xSemaphoreGive(rxMutex);
@@ -2660,6 +2663,8 @@ struct I2sOpusAudioPort::Impl {
       vTaskDelay(pdMS_TO_TICKS(5));
       return;
     }
+    if (config.processInput && samplesRead >= inputChannels)
+      config.processInput(readBuffer.data(), samplesRead / inputChannels, inputChannels, generation);
     size_t sourceOffset = 0;
     while (sourceOffset < samplesRead && captureEnabled.load() &&
            generation == captureGeneration.load()) {
@@ -2706,7 +2711,16 @@ struct I2sOpusAudioPort::Impl {
     output.len = static_cast<uint32_t>(decodeScratch.size() * sizeof(int16_t));
     esp_audio_dec_info_t info{};
     const esp_audio_err_t result = esp_opus_dec_decode(decoder, &input, &output, &info);
-    if (result != ESP_AUDIO_ERR_OK || output.decoded_size == 0 || info.channel != 1) {
+    const size_t maximumDecodedBytes =
+        static_cast<size_t>(sourceRate) * durationMs / 1000 * sizeof(int16_t);
+    if (result != ESP_AUDIO_ERR_OK || output.decoded_size == 0 ||
+        output.decoded_size > output.len ||
+        output.decoded_size > maximumDecodedBytes ||
+        output.decoded_size % sizeof(int16_t) != 0 || info.channel != 1 ||
+        info.sample_rate != sourceRate) {
+      // A packet may contain a different actual duration from its negotiated
+      // format. Reject oversized PCM before resize() so network input cannot
+      // grow a pooled playback buffer or bypass the queue's time budget.
       ++decodeErrors;
       decoderResetRequested.store(true);
       return false;
@@ -2715,10 +2729,6 @@ struct I2sOpusAudioPort::Impl {
     const size_t decodedSamples = output.decoded_size / sizeof(int16_t);
     const size_t sourceFrames = decodedSamples / info.channel;
     if (sourceFrames == 0) {
-      return false;
-    }
-    if (info.sample_rate == 0) {
-      ++decodeErrors;
       return false;
     }
     const size_t destinationFrames = static_cast<size_t>(
@@ -2756,6 +2766,19 @@ struct I2sOpusAudioPort::Impl {
       playbackResampler.interpolationInitialized = true;
     } else if (!upsample) {
       playbackResampler.interpolationInitialized = false;
+    }
+    if (sameRate) {
+      // The common 24 kHz server -> 24 kHz codec path needs no interpolation,
+      // FIR history, phase arithmetic or bounds checks per sample.
+      if (outputChannels == 1) {
+        std::copy_n(decodeScratch.data(), sourceFrames, chunk.pcm.data());
+      } else {
+        for (size_t index = 0; index < sourceFrames; ++index) {
+          chunk.pcm[index * 2] = decodeScratch[index];
+          chunk.pcm[index * 2 + 1] = decodeScratch[index];
+        }
+      }
+      return true;
     }
     auto filteredPlaybackSample = [&](size_t sourceIndex) -> int16_t {
       if (!filterPlayback) {
@@ -2825,7 +2848,7 @@ struct I2sOpusAudioPort::Impl {
     return true;
   }
 
-  bool writePlaybackChunk(const PlaybackChunk& chunk) {
+  bool writePlaybackChunk(PlaybackChunk& chunk) {
     if (chunk.generation != playbackGeneration.load() || playbackSuppressed.load()) {
       return false;
     }
@@ -2845,6 +2868,20 @@ struct I2sOpusAudioPort::Impl {
     // xiaozhi-esp32 AudioService. The network task never blocks on I2S.
     const uint8_t* pcm = nullptr;
     size_t totalBytes = 0;
+    // Keep the viseme callback on the original signal. Gain changes ramp
+    // over 64 frames and partial I2S retries reuse the same scaled buffer.
+    const int target = targetGain.load(std::memory_order_relaxed);
+    const int16_t* source = chunk.pcm.data();
+    if (target != 32768 || currentGain != target) {
+      int16_t* dst = chunk.pcm.data();
+      if (config.playbackPcm) {
+        scaledPcm.resize(chunk.pcm.size());
+        dst = scaledPcm.data();
+      }
+      i2s_opus_detail::applyGain(source,dst,chunk.pcm.size(),outputChannels,currentGain,target);
+      currentGain = target;
+      source = dst;
+    }
     if (config.hardware.output.dataBits == 32) {
       writeBuffer32.resize(chunk.pcm.size());
       // Decoded Opus is always PCM16. The ESP-IDF 32-bit DMA word must carry
@@ -2855,7 +2892,7 @@ struct I2sOpusAudioPort::Impl {
           config.hardware.codecMode == CodecMode::None ? speakerGainQ15 : 32768;
       for (size_t index = 0; index < chunk.pcm.size(); ++index) {
         const int32_t scaled = static_cast<int32_t>(
-            (static_cast<int64_t>(chunk.pcm[index]) * outputGainQ15) >> 15);
+            (static_cast<int64_t>(source[index]) * outputGainQ15) >> 15);
         writeBuffer32[index] = leftShift == 0
                                    ? scaled
                                    : static_cast<int32_t>(
@@ -2865,7 +2902,7 @@ struct I2sOpusAudioPort::Impl {
       pcm = reinterpret_cast<const uint8_t*>(writeBuffer32.data());
       totalBytes = writeBuffer32.size() * sizeof(int32_t);
     } else {
-      pcm = reinterpret_cast<const uint8_t*>(chunk.pcm.data());
+      pcm = reinterpret_cast<const uint8_t*>(source);
       totalBytes = chunk.pcm.size() * sizeof(int16_t);
     }
     size_t offset = 0;
@@ -2903,6 +2940,13 @@ struct I2sOpusAudioPort::Impl {
         applyCodecMute(true);
         return false;
       }
+      if (config.playbackPcm && written && !muted && !playbackSuppressed.load() &&
+          chunk.generation == playbackGeneration.load()) {
+        const size_t first = offset / bytesPerFrame;
+        const size_t end = (offset + written) / bytesPerFrame;
+        if (end > first) config.playbackPcm(chunk.pcm.data() + first * outputChannels,
+                                           end - first, outputChannels, chunk.generation);
+      }
       offset += written;
       if (written != 0) {
         lastProgressMs = millis();
@@ -2921,6 +2965,9 @@ struct I2sOpusAudioPort::Impl {
     if (!workersRunning.load() || queueMutex == nullptr || frame.opus == nullptr ||
         frame.opus_size == 0 ||
         frame.opus_size > config.maximumDownlinkOpusBytes ||
+        frame.format.channels != 1 ||
+        !i2s_opus_detail::validOpusSampleRate(frame.format.sample_rate) ||
+        !i2s_opus_detail::validOpusFrameDuration(frame.format.frame_duration_ms) ||
         frame.format.frame_duration_ms > config.maximumDecodeQueueMs) {
       ++droppedDecodePackets;
       nextDownlinkNeedsReset = true;
@@ -3119,7 +3166,7 @@ struct I2sOpusAudioPort::Impl {
                 : 0;
         if (!uplink(packet.opus.data(), packet.opus.size(), timestamp)) {
           ++rejectedUplinkPackets;
-        }
+        } else ++sent;
       }
       pendingUplinkRecycle = std::move(packet.opus);
     }
@@ -3169,6 +3216,9 @@ struct I2sOpusAudioPort::Impl {
   }
 
   void logPerformance() {
+    if (config.performanceLogIntervalMs == 0) {
+      return;
+    }
     // Do not use printf on the protocol task: even an attached USB monitor can
     // stop consuming data. Flush only the currently advertised TX capacity.
     // Applications sharing Serial from other tasks must serialize those writes
@@ -3297,7 +3347,7 @@ bool I2sOpusAudioPort::begin(const xiaozhi::AudioFormat& captureFormat, Uplink u
       config.maximumUplinkPackets > 0 && config.uplinkPacketsPerLoop > 0 &&
       config.playbackWriteTimeoutMs > 0 &&
       config.inputTaskStackBytes > 0 && config.decoderTaskStackBytes > 0 &&
-      config.outputTaskStackBytes > 0 && config.performanceLogIntervalMs > 0 &&
+      config.outputTaskStackBytes > 0 &&
       config.autoChannelSwitchRatio >= 1.0f &&
       config.captureLogIntervalPackets > 0 &&
        (!config.enableSpeechConditioning ||
@@ -3312,10 +3362,13 @@ bool I2sOpusAudioPort::begin(const xiaozhi::AudioFormat& captureFormat, Uplink u
           ? 1
           : config.hardware.input.channels;
   const size_t outputChannels = config.hardware.output.channels;
-  if (impl_->started || !uplink || captureFormat.sample_rate == 0 ||
+  if (impl_->started || !uplink ||
+      !i2s_opus_detail::validOpusSampleRate(captureFormat.sample_rate) ||
       captureFormat.channels != 1 ||
       i2s_opus_detail::encoderDuration(captureFormat.frame_duration_ms) ==
           ESP_OPUS_ENC_FRAME_DURATION_ARG ||
+      (bool(config.idleInput) != bool(config.idleInputEnabled)) ||
+      (config.idleInput && config.enableWakeDetection) ||
       !validFrameSize || !validWakeConfig || !validPipelineConfig ||
       !validHardwareConfig ||
       (config.captureChannel == CaptureChannel::Right && inputChannels != 2)) {
@@ -3336,6 +3389,11 @@ bool I2sOpusAudioPort::begin(const xiaozhi::AudioFormat& captureFormat, Uplink u
   impl_->captureSamplesPerPacket = static_cast<size_t>(captureSampleProduct / 1000);
   impl_->captured.resize(impl_->hardwareFramesPerPacket * inputChannels);
   impl_->readBuffer.resize(config.readFramesPerLoop * inputChannels);
+  impl_->currentGain = impl_->targetGain.load();
+  if (config.playbackPcm)
+    impl_->scaledPcm.reserve(static_cast<size_t>(outputRate)*60/1000*outputChannels);
+  impl_->sent.store(0);
+  impl_->staged.store(0);
   if (config.hardware.inputMode == InputMode::I2sStandard &&
       config.hardware.input.dataBits == 32) {
     impl_->readBuffer32.resize(impl_->readBuffer.size());
@@ -3398,13 +3456,39 @@ void I2sOpusAudioPort::loop() {
     impl_->wakeEnablePendingAfterPlayback = false;
     impl_->setWakeDetection(true);
   }
-  impl_->drainUplink();
+  if (!impl_->holdingUplink) impl_->drainUplink();
   impl_->logPerformance();
+}
+
+void I2sOpusAudioPort::armLocalStart() {
+  impl_->armedAt.store(millis() | 1U);
+}
+
+void I2sOpusAudioPort::setOutputPercent(uint8_t percent) {
+  impl_->targetGain.store((std::min<int>(100,percent)*32768+50)/100);
+}
+
+I2sOpusAudioPort::PipelineStats I2sOpusAudioPort::pipelineStats() const {
+  return {impl_->maximumEncodeUs.load(), impl_->maximumDecodeUs.load(),
+          impl_->droppedEncodePackets.load()+impl_->droppedUplinkPackets.load()+impl_->rejectedUplinkPackets.load(),
+          impl_->droppedDecodePackets.load(),
+          impl_->inputErrors.load()+impl_->outputErrors.load()+impl_->encodeErrors.load()+impl_->decodeErrors.load(),
+          impl_->staged.load(),impl_->sent.load(),impl_->playedPackets.load()};
 }
 
 void I2sOpusAudioPort::setCaptureEnabled(bool enabled) {
   if (!impl_->started) {
     return;
+  }
+  if (impl_->holdingUplink) {
+    impl_->holdingUplink = false;
+    if (enabled) {
+      if (xSemaphoreTake(impl_->queueMutex,0)==pdTRUE) {
+        impl_->staged.store(impl_->uplinkQueue.size());
+        xSemaphoreGive(impl_->queueMutex);
+      }
+      impl_->notifyAudioEvent();
+    }
   }
   if (enabled) {
     if (impl_->captureEnabled.load()) {
@@ -3415,6 +3499,7 @@ void I2sOpusAudioPort::setCaptureEnabled(bool enabled) {
     impl_->setWakeDetection(false);
     // Capture-owned state is reset by the input task, avoiding a race with a
     // packet that was already being conditioned when the session changed.
+    if (impl_->config.idleInput) impl_->flushInput.store(true);
     impl_->captureResetRequested.store(true);
     impl_->playbackTimestampResetRequested.store(true);
     impl_->captureEnabled.store(true);
@@ -3480,9 +3565,22 @@ uint32_t I2sOpusAudioPort::queuedPlaybackMs() const {
              : impl_->queuedPlaybackDurationMs();
 }
 
-void I2sOpusAudioPort::onClientStateChanged(xiaozhi::State,
+void I2sOpusAudioPort::onClientStateChanged(xiaozhi::State oldState,
                                             xiaozhi::State newState) {
   if (impl_ != nullptr && impl_->started) {
+    // Client's logical capture is still OFF while connecting. Explicitly
+    // invalidate the local generation on cancel, error, or a competing TTS.
+    if (impl_->holdingUplink && newState != xiaozhi::State::Listening)
+      setCaptureEnabled(false);
+    const auto armed = impl_->armedAt.exchange(0);
+    if (armed && oldState == xiaozhi::State::Idle &&
+        newState == xiaozhi::State::Connecting &&
+        uint32_t((millis()|1U)-armed)<1000 && impl_->isPlaybackIdle()) {
+      impl_->flushInput.store(true);
+      impl_->staged.store(0);
+      setCaptureEnabled(true);
+      impl_->holdingUplink = true;
+    }
     // In AutoStop/ManualStop, Client disables uplink capture before entering
     // Speaking. WakeNet can then own RX while the output task continues TX.
     // Realtime capture must retain all RX samples for server AEC/VAD; never
@@ -3564,3 +3662,4 @@ I2sOpusAudioPort::WakeStats I2sOpusAudioPort::wakeStats() const {
   }
   return stats;
 }
+

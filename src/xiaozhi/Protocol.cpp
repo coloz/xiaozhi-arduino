@@ -12,14 +12,71 @@ namespace {
 constexpr size_t kProtocol2HeaderSize = 16;
 constexpr size_t kProtocol3HeaderSize = 4;
 
+class JsonMessageReader {
+public:
+    JsonMessageReader(const uint8_t* data, size_t size) : data_(data), size_(size) {}
+
+    int read() {
+        if (position_ == size_) {
+            return -1;
+        }
+        const uint8_t character = data_[position_++];
+        saw_nul_ = saw_nul_ || character == 0;
+        return character;
+    }
+
+    size_t readBytes(char* destination, size_t requested) {
+        const size_t available = std::min(requested, size_ - position_);
+        if (available != 0) {
+            std::memcpy(destination, data_ + position_, available);
+            position_ += available;
+        }
+        return available;
+    }
+
+    bool hasOnlyTrailingWhitespace() const {
+        if (saw_nul_) {
+            return false;
+        }
+        for (size_t index = position_; index < size_; ++index) {
+            const uint8_t character = data_[index];
+            if (character != ' ' && character != '\t' && character != '\n' && character != '\r') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+private:
+    const uint8_t* data_;
+    size_t size_;
+    size_t position_ = 0;
+    bool saw_nul_ = false;
+};
+
+class JsonAppendWriter {
+public:
+    explicit JsonAppendWriter(std::string& output) : output_(output) {}
+    size_t write(uint8_t character) {
+        output_.push_back(static_cast<char>(character));
+        return 1;
+    }
+    size_t write(const uint8_t* data, size_t size) {
+        output_.append(reinterpret_cast<const char*>(data), size);
+        return size;
+    }
+
+private:
+    std::string& output_;
+};
+
 uint16_t readBe16(const uint8_t* data) {
     return static_cast<uint16_t>((static_cast<uint16_t>(data[0]) << 8U) |
                                  static_cast<uint16_t>(data[1]));
 }
 
 uint32_t readBe32(const uint8_t* data) {
-    return (static_cast<uint32_t>(data[0]) << 24U) |
-           (static_cast<uint32_t>(data[1]) << 16U) |
+    return (static_cast<uint32_t>(data[0]) << 24U) | (static_cast<uint32_t>(data[1]) << 16U) |
            (static_cast<uint32_t>(data[2]) << 8U) | static_cast<uint32_t>(data[3]);
 }
 
@@ -36,9 +93,46 @@ void writeBe32(uint8_t* data, uint32_t value) {
 }
 
 bool serializeDocument(JsonDocument& document, std::string& output) {
+    if (document.overflowed()) {
+        output.clear();
+        return false;
+    }
     output.clear();
+    output.reserve(measureJson(document));
     serializeJson(document, output);
     return !output.empty();
+}
+
+// Control messages are frequent and contain only strings and fixed tokens.
+// Write them into the caller's reusable buffer without allocating a JSON DOM.
+void appendJsonString(std::string& output, const std::string& value) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    output.push_back('"');
+    for (unsigned char character : value) {
+        if (character == '"' || character == '\\') {
+            output.push_back('\\');
+            output.push_back(static_cast<char>(character));
+        } else if (character < 0x20U) {
+            output.append("\\u00");
+            output.push_back(kHex[character >> 4U]);
+            output.push_back(kHex[character & 0x0fU]);
+        } else {
+            output.push_back(static_cast<char>(character));
+        }
+    }
+    output.push_back('"');
+}
+
+void beginSessionMessage(const std::string& session_id, std::string& output) {
+    if (&session_id == &output) {
+        const std::string copy = session_id;
+        beginSessionMessage(copy, output);
+        return;
+    }
+    output.clear();
+    output.reserve(session_id.size() + 96U);
+    output.append("{\"session_id\":");
+    appendJsonString(output, session_id);
 }
 
 bool jsonStringEquals(JsonVariantConst value, const char* expected) {
@@ -74,8 +168,8 @@ bool validWebSocketUrl(const std::string& url) {
     }
     const size_t scheme_size = url.rfind("ws://", 0) == 0 ? 5U : 6U;
     const size_t path = url.find('/', scheme_size);
-    const std::string authority = url.substr(
-        scheme_size, path == std::string::npos ? std::string::npos : path - scheme_size);
+    const std::string authority =
+        url.substr(scheme_size, path == std::string::npos ? std::string::npos : path - scheme_size);
     if (authority.empty() || authority.find('@') != std::string::npos ||
         authority.find('[') != std::string::npos || authority.find(']') != std::string::npos ||
         authority.find('?') != std::string::npos || authority.find('#') != std::string::npos) {
@@ -104,15 +198,55 @@ bool validWebSocketUrl(const std::string& url) {
 
 }  // namespace
 
-size_t Protocol::maximumAudioFrameBytes(uint8_t version,
-                                        size_t maximum_payload_bytes) {
-    if (version == 2) {
-        return maximum_payload_bytes + kProtocol2HeaderSize;
+size_t Protocol::maximumAudioFrameBytes(uint8_t version, size_t maximum_payload_bytes) {
+    const size_t header = version == 2   ? kProtocol2HeaderSize
+                          : version == 3 ? kProtocol3HeaderSize
+                                         : 0;
+    return maximum_payload_bytes > std::numeric_limits<size_t>::max() - header
+               ? std::numeric_limits<size_t>::max()
+               : maximum_payload_bytes + header;
+}
+
+bool Protocol::parseJson(const uint8_t* data, size_t size, JsonDocument& document,
+                         std::string& error) {
+    document.clear();
+    if (data == nullptr || size == 0 || size > 16384) {
+        error = "JSON message is empty or exceeds 16384 bytes";
+        return false;
     }
-    if (version == 3) {
-        return maximum_payload_bytes + kProtocol3HeaderSize;
+    // ArduinoJson rejects whitespace after a standalone numeric root. Trim
+    // only the four JSON whitespace bytes so all value types are consistent.
+    while (size != 0 && (data[size - 1] == ' ' || data[size - 1] == '\t' ||
+                         data[size - 1] == '\n' || data[size - 1] == '\r')) {
+        --size;
     }
-    return maximum_payload_bytes;
+    JsonMessageReader reader(data, size);
+    const DeserializationError json_error =
+        deserializeJson(document, reader, DeserializationOption::NestingLimit(8));
+    if (json_error) {
+        error = std::string("invalid JSON: ") + json_error.c_str();
+        document.clear();
+        return false;
+    }
+    if (!reader.hasOnlyTrailingWhitespace()) {
+        error = "JSON message contains trailing data";
+        document.clear();
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
+bool Protocol::parseJsonObject(const uint8_t* data, size_t size, JsonDocument& document,
+                               std::string& error) {
+    if (!parseJson(data, size, document, error)) {
+        return false;
+    }
+    if (!document.is<JsonObject>()) {
+        error = "JSON root must be an object";
+        return false;
+    }
+    return true;
 }
 
 bool Protocol::validateConfig(const ClientConfig& config, std::string& error) {
@@ -133,8 +267,7 @@ bool Protocol::validateConfig(const ClientConfig& config, std::string& error) {
         error = "client_id must contain 1..128 characters";
         return false;
     }
-    if (config.authorization.size() > 2048 ||
-        hasHeaderControlCharacter(config.authorization)) {
+    if (config.authorization.size() > 2048 || hasHeaderControlCharacter(config.authorization)) {
         error = "authorization is unsafe or longer than 2048 bytes";
         return false;
     }
@@ -146,8 +279,12 @@ bool Protocol::validateConfig(const ClientConfig& config, std::string& error) {
         error = "protocol_version must be 1, 2, or 3";
         return false;
     }
-    if (config.enable_voice_barge_in && !config.enable_server_aec) {
-        error = "voice barge-in requires server AEC";
+    if (config.enable_device_aec && config.enable_server_aec) {
+        error = "select either device or server AEC";
+        return false;
+    }
+    if (config.enable_voice_barge_in && !config.realtimeVoice()) {
+        error = "voice barge-in requires device or server AEC";
         return false;
     }
     if (!validSampleRate(config.input_audio.sample_rate) ||
@@ -175,8 +312,7 @@ bool Protocol::validateConfig(const ClientConfig& config, std::string& error) {
     return true;
 }
 
-bool Protocol::makeHello(const ClientConfig& config, std::string& output,
-                         std::string& error) {
+bool Protocol::makeHello(const ClientConfig& config, std::string& output, std::string& error) {
     if (!validateConfig(config, error)) {
         return false;
     }
@@ -187,6 +323,9 @@ bool Protocol::makeHello(const ClientConfig& config, std::string& output,
     document["transport"] = "websocket";
     JsonObject features = document["features"].to<JsonObject>();
     features["mcp"] = config.enable_mcp;
+    // Dynamic glyph delivery is optional in the 2.5.x protocol. Arduino
+    // displays own their fonts and do not currently accept pushed glyphs.
+    features["glyph_push"] = false;
     if (config.enable_server_aec) {
         features["aec"] = true;
     }
@@ -206,23 +345,15 @@ bool Protocol::makeHello(const ClientConfig& config, std::string& output,
 
 bool Protocol::parseServerHello(const uint8_t* data, size_t size, ServerHello& output,
                                 std::string& error) {
-    if (data == nullptr || size == 0) {
-        error = "empty server hello";
-        return false;
-    }
-
     JsonDocument document;
-    const DeserializationError json_error = deserializeJson(document, data, size);
-    if (json_error) {
-        error = std::string("invalid server hello JSON: ") + json_error.c_str();
+    if (!parseJsonObject(data, size, document, error)) {
         return false;
     }
 
     return parseServerHello(document.as<JsonObjectConst>(), output, error);
 }
 
-bool Protocol::parseServerHello(JsonObjectConst root, ServerHello& output,
-                                std::string& error) {
+bool Protocol::parseServerHello(JsonObjectConst root, ServerHello& output, std::string& error) {
     if (root.isNull() || !jsonStringEquals(root["type"], "hello")) {
         error = "server hello has an invalid type";
         return false;
@@ -251,15 +382,17 @@ bool Protocol::parseServerHello(JsonObjectConst root, ServerHello& output,
     }
 
     AudioFormat audio{24000, 60, 1};
+    if (!root["audio_params"].isNull() && !root["audio_params"].is<JsonObjectConst>()) {
+        error = "server audio_params must be an object";
+        return false;
+    }
     JsonObjectConst audio_json = root["audio_params"].as<JsonObjectConst>();
     if (!audio_json.isNull()) {
-        if (!audio_json["format"].isNull() &&
-            !jsonStringEquals(audio_json["format"], "opus")) {
+        if (!audio_json["format"].isNull() && !jsonStringEquals(audio_json["format"], "opus")) {
             error = "server requested a non-Opus audio format";
             return false;
         }
-        if (!audio_json["sample_rate"].isNull() &&
-            !audio_json["sample_rate"].is<uint32_t>()) {
+        if (!audio_json["sample_rate"].isNull() && !audio_json["sample_rate"].is<uint32_t>()) {
             error = "server sample_rate must be an integer";
             return false;
         }
@@ -296,77 +429,96 @@ bool Protocol::parseServerHello(JsonObjectConst root, ServerHello& output,
 
 bool Protocol::makeStartListening(const std::string& session_id, ListeningMode mode,
                                   std::string& output) {
-    JsonDocument document;
-    document["session_id"] = session_id;
-    document["type"] = "listen";
-    document["state"] = "start";
+    const char* mode_name = nullptr;
     switch (mode) {
         case ListeningMode::AutoStop:
-            document["mode"] = "auto";
+            mode_name = "auto";
             break;
         case ListeningMode::ManualStop:
-            document["mode"] = "manual";
+            mode_name = "manual";
             break;
         case ListeningMode::Realtime:
-            document["mode"] = "realtime";
+            mode_name = "realtime";
             break;
     }
-    return serializeDocument(document, output);
+    if (mode_name == nullptr) {
+        output.clear();
+        return false;
+    }
+    beginSessionMessage(session_id, output);
+    output.append(",\"type\":\"listen\",\"state\":\"start\",\"mode\":\"");
+    output.append(mode_name);
+    output.append("\"}");
+    return true;
 }
 
 bool Protocol::makeStopListening(const std::string& session_id, std::string& output) {
-    JsonDocument document;
-    document["session_id"] = session_id;
-    document["type"] = "listen";
-    document["state"] = "stop";
-    return serializeDocument(document, output);
+    beginSessionMessage(session_id, output);
+    output.append(",\"type\":\"listen\",\"state\":\"stop\"}");
+    return true;
 }
 
-bool Protocol::makeWakeWordDetected(const std::string& session_id,
-                                    const std::string& wake_word, std::string& output) {
-    JsonDocument document;
-    document["session_id"] = session_id;
-    document["type"] = "listen";
-    document["state"] = "detect";
-    document["text"] = wake_word;
-    return serializeDocument(document, output);
-}
-
-bool Protocol::makeAbort(const std::string& session_id, AbortReason reason,
-                         std::string& output) {
-    JsonDocument document;
-    document["session_id"] = session_id;
-    document["type"] = "abort";
-    if (reason == AbortReason::WakeWordDetected) {
-        document["reason"] = "wake_word_detected";
+bool Protocol::makeWakeWordDetected(const std::string& session_id, const std::string& wake_word,
+                                    std::string& output) {
+    if (&output == &session_id || &output == &wake_word) {
+        const std::string session_copy = session_id;
+        const std::string word_copy = wake_word;
+        return makeWakeWordDetected(session_copy, word_copy, output);
     }
-    return serializeDocument(document, output);
+    beginSessionMessage(session_id, output);
+    output.append(",\"type\":\"listen\",\"state\":\"detect\",\"text\":");
+    appendJsonString(output, wake_word);
+    output.push_back('}');
+    return true;
+}
+
+bool Protocol::makeAbort(const std::string& session_id, AbortReason reason, std::string& output) {
+    if (reason != AbortReason::None && reason != AbortReason::WakeWordDetected) {
+        output.clear();
+        return false;
+    }
+    beginSessionMessage(session_id, output);
+    output.append(",\"type\":\"abort\"");
+    if (reason == AbortReason::WakeWordDetected) {
+        output.append(",\"reason\":\"wake_word_detected\"");
+    }
+    output.push_back('}');
+    return true;
 }
 
 bool Protocol::makeMcp(const std::string& session_id, const std::string& payload,
                        std::string& output, std::string& error) {
+    if (&output == &session_id || &output == &payload) {
+        const std::string session_copy = session_id;
+        const std::string payload_copy = payload;
+        return makeMcp(session_copy, payload_copy, output, error);
+    }
+    output.clear();
+    if (payload.empty() || payload.size() > 16384) {
+        error = "MCP payload is empty or exceeds 16384 bytes";
+        return false;
+    }
     JsonDocument payload_document;
-    const DeserializationError json_error = deserializeJson(payload_document, payload);
-    if (json_error || !payload_document.is<JsonObject>()) {
-        error = "MCP payload must be a JSON object";
+    if (!parseJsonObject(reinterpret_cast<const uint8_t*>(payload.data()), payload.size(),
+                         payload_document, error)) {
         return false;
     }
 
-    JsonDocument document;
-    document["session_id"] = session_id;
-    document["type"] = "mcp";
-    document["payload"].set(payload_document.as<JsonObjectConst>());
-    if (!serializeDocument(document, output)) {
-        error = "failed to serialize MCP envelope";
-        return false;
-    }
+    beginSessionMessage(session_id, output);
+    output.reserve(output.size() + measureJson(payload_document) + 32U);
+    output.append(",\"type\":\"mcp\",\"payload\":");
+    // ArduinoJson 7.4's std::string writer clears its destination. Use an
+    // explicit appending writer to keep the prefix without another DOM/copy.
+    JsonAppendWriter writer(output);
+    serializeJson(payload_document, writer);
+    output.push_back('}');
     error.clear();
     return true;
 }
 
 bool Protocol::encodeAudio(uint8_t version, const uint8_t* opus, size_t opus_size,
-                           uint32_t timestamp, size_t max_payload,
-                           std::vector<uint8_t>& output, std::string& error) {
+                           uint32_t timestamp, size_t max_payload, std::vector<uint8_t>& output,
+                           std::string& error) {
     if ((opus == nullptr && opus_size != 0) || opus_size == 0 || opus_size > max_payload ||
         opus_size > std::numeric_limits<uint16_t>::max()) {
         error = "invalid Opus payload size";
@@ -401,8 +553,8 @@ bool Protocol::encodeAudio(uint8_t version, const uint8_t* opus, size_t opus_siz
 }
 
 bool Protocol::parseAudioView(uint8_t version, const uint8_t* data, size_t size,
-                              const AudioFormat& format, size_t max_payload,
-                              AudioFrameView& output, std::string& error) {
+                              const AudioFormat& format, size_t max_payload, AudioFrameView& output,
+                              std::string& error) {
     if (data == nullptr || size == 0) {
         error = "empty audio frame";
         return false;
@@ -420,8 +572,8 @@ bool Protocol::parseAudioView(uint8_t version, const uint8_t* data, size_t size,
         const uint16_t wire_version = readBe16(data);
         const uint16_t type = readBe16(data + 2);
         const uint32_t declared_size = readBe32(data + 12);
-        if (wire_version != 2 || type != 0) {
-            error = "protocol v2 frame has an invalid version or type";
+        if (wire_version != 2 || type != 0 || readBe32(data + 4) != 0) {
+            error = "protocol v2 frame has an invalid version, type, or reserved field";
             return false;
         }
         if (declared_size != size - kProtocol2HeaderSize) {
@@ -466,8 +618,8 @@ bool Protocol::parseAudioView(uint8_t version, const uint8_t* data, size_t size,
 }
 
 bool Protocol::decodeAudio(uint8_t version, const uint8_t* data, size_t size,
-                           const AudioFormat& format, size_t max_payload,
-                           AudioFrame& output, std::string& error) {
+                           const AudioFormat& format, size_t max_payload, AudioFrame& output,
+                           std::string& error) {
     AudioFrameView view;
     if (!parseAudioView(version, data, size, format, max_payload, view, error)) {
         return false;

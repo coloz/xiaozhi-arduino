@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "Esp32Identity.h"
+#include "Protocol.h"
 
 namespace xiaozhi {
 namespace {
@@ -190,7 +191,7 @@ std::string buildOfficialSystemInfo(const std::string& device_id,
     document["minimum_free_heap_size"] = ESP.getMinFreeHeap();
     document["mac_address"] = device_id;
     document["uuid"] = client_id;
-    document["chip_model_name"] = "esp32s3";
+    document["chip_model_name"] = CONFIG_IDF_TARGET;
 
     esp_chip_info_t chip_info{};
     esp_chip_info(&chip_info);
@@ -227,10 +228,7 @@ bool Provisioning::parse(const uint8_t* data, size_t size, ProvisioningResult& o
     }
 
     JsonDocument document;
-    const DeserializationError json_error = deserializeJson(document, data, size);
-    if (json_error || !document.is<JsonObject>()) {
-        error = json_error ? std::string("invalid provisioning JSON: ") + json_error.c_str()
-                           : "provisioning response must be an object";
+    if (!Protocol::parseJsonObject(data, size, document, error)) {
         return false;
     }
     JsonObjectConst root = document.as<JsonObjectConst>();
@@ -578,3 +576,4 @@ bool ArduinoOfficialService::configure(ClientConfig& config,
 }
 
 }  // namespace xiaozhi
+

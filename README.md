@@ -5,6 +5,79 @@
 这是基于小智项目的Arduino实现。
 它不是把原 ESP-IDF 工程整体复制进 Arduino，而是保留语音会话必需的协议与状态逻辑，将显示、板卡和算法实现改成可选适配层。
 
+## 2.7.1 异步连接与内存
+
+使用异步传输时，Client 分别为等待连接打开、等待服务端 hello 计时，每段使用 `ClientConfig::handshake_timeout_ms`，默认 10 秒。超时后关闭会话并回到空闲，未完成的同步网络调用仍可能继续，但过期结果会被丢弃。若希望远端关闭后等待下一次唤醒，可设 `AsyncTransportConfig::reconnect_after_disconnect = false`。
+
+ESP32 可设 `AsyncTransportConfig::prefer_psram_payloads = true`，使音频收发槽优先使用 PSRAM，给 TLS 留出内部内存。默认关闭，外部内存不可用时回退到普通堆。
+
+有 PSRAM 且启用 FreeRTOS 外部栈支持的板卡还可设置音频配置的 `processingStacksInPsram = true`，将录音和 Opus 任务栈放到 PSRAM。此选项默认关闭。启用后如果外部栈分配失败，音频启动会返回失败。
+
+## 2.6.0 可选性能配置
+
+已有工程可以继续使用原来的构造方式。低延迟和高性能模式需要同时配置音频端口、网络传输和助手。先选板型和硬件采样率，再套用配置，最后按板型覆盖参数。以下代码需在音频板型头文件之后使用。
+
+```cpp
+constexpr auto mode = xiaozhi::PerformanceProfile::Performance;
+I2sOpusAudioPort::Config makeAudio() {
+    auto a = xiaozhi_audio_board::makeConfig();
+    xiaozhi::tuneAudio(a, mode);
+    return a;
+}
+I2sOpusAudioPort audio(makeAudio());
+xiaozhi::Assistant assistant(xiaozhi::transportFor(mode));
+
+// 在 setup() 中，先填好网络和回调，再启动。
+// xiaozhi::AssistantConfig cfg;
+// xiaozhi::tuneAssistant(cfg, mode);
+// assistant.attachAudioPort(&audio);
+// assistant.begin(cfg, callbacks);
+```
+
+| 预设 | 每轮最多发送音频包 | 网络收包槽 / 发包槽 | 本地上行包数 | 默认播放尾延时 |
+|---|---:|---:|---:|---:|
+| Standard | 1 | 2 / 4 | 40 | 100 ms |
+| LowLatency | 2 | 4 / 12 | 8 | 55 ms |
+| Performance | 4 | 6 / 24 | 20 | 65 ms |
+
+Standard 保留传入的配置。其余两档按单包 Opus 配置 1275 字节音频上限，预取 WebSocket 域名，保留原有证书校验和断开语义。补发包前检查控制队列和时间预算。自定义服务器若使用更大的音频包，请同步调整客户端、传输和解码上限。更改 DMA 参数时，尾延时须覆盖 DMA 和扬声器余音。P4 可从 Performance 开始，内存较紧的 S3 建议先试 LowLatency。
+
+- 只在用户主动发起新会话时，在 `assistant.requestToggleChat()` 前调用 `audio.armLocalStart()`。设备在握手期间把最近的 Opus 包留在内存，获准聆听后发送。取消或失败会使本次缓存失效。60 ms 帧下两档分别缓存约 480 ms 和 1200 ms。不要在后台自动调用。
+- `audio.setOutputPercent(60)` 将数字振幅设为原来的 60%，应用层负责持久化。可用 `audio.pipelineStats()` 和 `assistant.transportStats()` 检查丢包、错误和时延。PCM 与电平回调在音频工作任务运行，指针仅在回调内有效，回调内避免阻塞、打印或分配内存。
+- `enableSpeechConditioning` 和 `adaptiveSpeechGate` 同时开启时，噪声门随安静片段的 RMS 调节。默认关闭。它不会自行发送结束指令。保留默认 60 ms 帧，只有已知服务端支持时再试 20 或 40 ms 帧。
+- P4 的设备标识使用自身基础 MAC。随附 EspressifOpus 在 extras 内分别提供 esp32p4 和 esp32s3 静态库。板级联网驱动、设备分区、显示和 Wi-Fi 省电策略仍由应用决定。
+
+## 2.5.2：完整非阻塞语音示例
+
+优先从 [CompleteAssistant](examples/CompleteAssistant/README.md) 开始。默认使用 ESP32-S3 Basic / ES8311，包含录音、Opus、TTS、官方配置与激活、断线恢复、按钮/串口打断、MCP GPIO 工具和运行统计；无需显示库，默认无需唤醒模型。复制示例的 `Secrets.example.h` 为 `Secrets.h` 并填写 Wi-Fi，选择至少 3 MB 应用分区即可编译。
+
+新的 `Assistant` 集成了 Transport、Client 和 Runtime：`begin()` 提交后台启动，`loop()` 限量派发应用回调，控制统一调用 `request*()`。Wi-Fi、NTP、HTTP/TLS、激活轮询和音频初始化都在后台任务中，Arduino 主循环从启动起就能处理自己的业务。局域网明文 `ws://` 不要求互联网或 NTP；`wss://` 使用证书验证。`begin/end/loop` 由同一个应用任务调用，MCP handler 应只做有界操作。
+
+```cpp
+// 已选择音频板型并创建 audio 后：
+xiaozhi::Assistant assistant;
+
+void setup() {
+  assistant.attachAudioPort(&audio);
+  xiaozhi::AssistantConfig config;
+  config.wifi_ssid = "YOUR_SSID";
+  config.wifi_password = "YOUR_PASSWORD";
+  assistant.begin(config);  // 不等待联网、激活或音频初始化
+}
+
+void loop() {
+  assistant.loop(4);
+  // 按钮等业务调用 assistant.requestToggleChat() / requestAbortSpeaking()
+  delay(1);  // 让出一个调度 tick，独立协议与音频任务继续运行
+}
+```
+
+本次对齐 [官方 main 提交 e076ac4（2026-10-13）](https://github.com/78/xiaozhi-esp32/commit/e076ac496e2d93dc3a2308a0491d745afe9489ab)，核对了应用、状态机、WebSocket、MCP 和音频核心源码。新增 MCP 字符串 `maxLength` 和初始化能力回调；`notify` 的 URL/字幕通过 `EventType::Notification` 有界传递给应用扩展。HTTP/Ogg 通知播放、MQTT/UDP 和动态字形推送仍属于独立扩展，hello 明确声明 `glyph_push=false`，不能把完整语音示例理解为移植所有 ESP-IDF 功能。
+
+性能改动包括控制 JSON 直写、状态监听器快照复用、默认不预留原始事件 JSON（默认 4 槽节省约 8 KiB payload 容量）、同采样率播放直通、整数下采样跳过无贡献 FIR。48→16 kHz 的一个 60 ms 包由 1920 次滤波取样降至 960 次，PCM 保持一致；这代表该滤波路径的计算削减，不是整机性能翻倍。完整示例关闭音频任务周期串口日志，采用固定日志环和 1200 ms 下行积压上限。
+
+可在主机运行 `tests/host` 回归：`cmake -S tests -B .build/host -DARDUINOJSON_INCLUDE_DIR=<ArduinoJson/src>`、`cmake --build .build/host --config Release`、`ctest --test-dir .build/host -C Release --output-on-failure`。Windows 也可运行 `tests/run-host.ps1 -ArduinoJsonInclude <ArduinoJson/src> -Compiler <g++或zig路径>`。已执行的分配探针同时覆盖 C++ new 和 ArduinoJson malloc/realloc：8000 条控制消息、8000 次状态转换均为 0 次堆分配。真机仍需验证录音、音质、DMA 残留、WakeNet/AEC、弱网与恢复时序。
+
 ## 设计目标
 
 - 保持 Xiaozhi WebSocket 协议 v1/v2/v3、Opus 帧格式、会话状态和 MCP JSON-RPC 兼容。
@@ -186,7 +259,9 @@ callbacks.on_event = [](const xiaozhi::Event& event) {
 `TftEmotionFace` 和 `U8g2RobotEyesEmotion` 都直接调用
 `eyes.setExpression(event.emotion.c_str())`，不再维护第二份表情映射表。两者使用官方配置服务；将各自的 `Secrets.example.h` 复制为被 Git 忽略的 `Secrets.h` 并填写 Wi-Fi 即可。没有该文件时，示例自动离线轮播全部 21 种表情，便于先做屏幕和动画板测。
 
-## 最小用法
+## 底层用法（同步初始化）
+
+以下保留手动组装底层对象的方式。`ArduinoOfficialService::configure()` 是同步 API，应放到自己的启动任务；需要从启动起保持应用主循环可用时，直接使用上面的 `Assistant` / `CompleteAssistant`。
 
 ```cpp
 #include <Xiaozhi.h>

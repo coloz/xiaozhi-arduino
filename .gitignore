@@ -1,6 +1,8 @@
 .build
-extras\tests\arduino
-tests
+# Keep portable regression sources in version control.
 examples/TftEmotionFace/Secrets.h
 examples/U8g2RobotEyesEmotion/Secrets.h
+examples/CompleteAssistant/Secrets.h
 todo.md
+extras\tests
+tests

@@ -4,7 +4,9 @@
 // Source: aily-blockly-boards/oj_esp32s3basic/board.json, version 1.0.1.
 
 #define XIAOZHI_AUDIO_PROFILE XIAOZHI_AUDIO_PROFILE_ES8311
+#ifndef XIAOZHI_AUDIO_ENABLE_WAKE_ESP_SR
 #define XIAOZHI_AUDIO_ENABLE_WAKE_ESP_SR 1
+#endif
 
 // ES8311 control and shared full-duplex I2S.
 #define BOARD_AUDIO_I2C_SDA 41

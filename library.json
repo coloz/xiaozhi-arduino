@@ -1,6 +1,6 @@
 {
   "name": "Xiaozhi",
-  "version": "2.4.0",
+  "version": "2.7.1",
   "description": "Reusable, headless Xiaozhi voice-session core for Arduino ESP32",
   "keywords": ["xiaozhi", "voice", "opus", "websocket", "mcp", "esp32"],
   "repository": {

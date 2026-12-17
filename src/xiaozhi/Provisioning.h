@@ -75,7 +75,7 @@ struct ProvisioningRequest {
     std::string url = kOfficialProvisioningUrl;
     std::string device_id;
     std::string client_id;
-    std::string user_agent = "xiaozhi-arduino/2.4.0";
+    std::string user_agent = "xiaozhi-arduino/2.7.1";
     std::string language = "zh-CN";
     std::string body_json;
     uint8_t activation_version = 1;

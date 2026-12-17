@@ -13,7 +13,13 @@ namespace xiaozhi {
 
 std::string Esp32Identity::deviceId() {
     std::array<uint8_t, 6> mac{};
+    // P4 delegates Wi-Fi to an external coprocessor. Its own stable identity
+    // is the base eFuse MAC, even when the radio is unavailable.
+#if CONFIG_IDF_TARGET_ESP32P4
+    if (esp_read_mac(mac.data(), ESP_MAC_BASE) != ESP_OK) {
+#else
     if (esp_read_mac(mac.data(), ESP_MAC_WIFI_STA) != ESP_OK) {
+#endif
         return {};
     }
     char output[18] = {};
@@ -61,3 +67,4 @@ std::string Esp32Identity::generateUuid() {
 }
 
 }  // namespace xiaozhi
+

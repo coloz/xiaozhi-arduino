@@ -330,9 +330,10 @@ class I2sOpusAudioPort final : public xiaozhi::EncodedAudioPort {
     CodecCallbacks codec;
 
     // Buffering and worker tasks.
-    // Match xiaozhi-esp32 2.4.0's 2400 ms compressed-packet queues. Playback
-    // still starts immediately and cancelPlayback() invalidates the complete
-    // backlog, so this absorbs Wi-Fi/server bursts without slowing barge-in.
+    // Compressed downlink burst budget. Latest upstream uses 1200 ms downlink
+    // and 2400 ms uplink; retain this larger Arduino compatibility default.
+    // Playback starts immediately and cancelPlayback() invalidates the backlog.
+    // Low-latency applications can choose 1200 ms and 22 decode packet slots.
     uint16_t maximumDecodeQueueMs = 2400;
     size_t maximumPlaybackChunks = 2;
     size_t maximumEncodePackets = 2;
@@ -351,6 +352,7 @@ class I2sOpusAudioPort final : public xiaozhi::EncodedAudioPort {
     uint32_t playbackWriteTimeoutMs = 250;
     uint32_t playbackMuteDelayMs = 600;
     uint32_t playbackIdleDelayMs = 100;
+    // Zero disables performance logging, including USB serial writes.
     uint32_t performanceLogIntervalMs = 10000;
 
     // Wake-word detection is optional, which lets boards without a compatible
@@ -377,7 +379,7 @@ class I2sOpusAudioPort final : public xiaozhi::EncodedAudioPort {
     // Optional substring used to select one WakeNet model from the partition.
     // Leave null to keep the ESP-SR default (the first WakeNet model).
     const char* wakeModelKeyword = nullptr;
-    const char* defaultWakeWord = "你好小智";
+    const char* defaultWakeWord = "浣犲ソ灏忔櫤";
     WakeDetectionMode wakeDetectionMode = WakeDetectionMode::Aggressive;
     // 0 keeps the model's mode-specific threshold; otherwise 0.4..0.9999.
     // A lower value accepts weaker matches sooner, but can cause false wakes.
@@ -386,12 +388,30 @@ class I2sOpusAudioPort final : public xiaozhi::EncodedAudioPort {
     uint8_t wakeTaskPriority = 5;
     int wakeTaskCore = 0;
 
-    // Fixed downlink ownership budget. 1275 bytes is the maximum legal Opus
-    // packet size. The queue has maximumDecodePackets slots, the pool has one
-    // extra buffer for the decoder, and maximumDecodeQueueMs remains the
-    // independent latency bound.
+    // Fixed downlink ownership budget. Each packet gets this byte capacity;
+    // increase it for a server that produces larger multi-frame Opus packets.
+    // The pool has one extra buffer for the decoder. maximumDecodeQueueMs is
+    // the independent latency bound.
     size_t maximumDecodePackets = 42;
     size_t maximumDownlinkOpusBytes = 1275;
+    // Borrowed PCM16, valid only during the call on its audio worker.
+    void (*playbackPcm)(const int16_t*, size_t frames, size_t channels, uint32_t generation) = nullptr;
+    void (*capturePcm)(const int16_t*, size_t monoSamples) = nullptr;
+    // Only when enableSpeechConditioning is true. Not a local end-of-turn signal.
+    bool adaptiveSpeechGate = false;
+    // Post-conditioning levels, measured once in the input worker.
+    void (*captureLevel)(uint32_t peak, uint32_t rms) = nullptr;
+    // Input task only, native rate, interleaved PCM. No blocking or retention.
+    // Local idle processing never enters the capture/encode/uplink queues.
+    // Mutually exclusive with built-in WakeNet, which owns RX when enabled.
+    bool (*idleInputEnabled)() = nullptr;
+    void (*idleInput)(const int16_t*, size_t frames, size_t channels) = nullptr;
+    // Runs before mono selection/conditioning. Clear DSP history on a new
+    // generation so a previous conversation cannot leak into the next one.
+    void (*processInput)(int16_t*, size_t frames, size_t channels, uint32_t generation) = nullptr;
+    // Opt in only on boards with PSRAM and FreeRTOS external stack support.
+    // DMA and the playback worker stay in internal memory.
+    bool processingStacksInPsram = false;
   };
 
   explicit I2sOpusAudioPort(const Config& config);
@@ -404,6 +424,14 @@ class I2sOpusAudioPort final : public xiaozhi::EncodedAudioPort {
   void end() override;
   void loop() override;
   void setCaptureEnabled(bool enabled) override;
+  // Explicit opt-in on a local start gesture. Buffer compressed frames in RAM
+  // through the handshake, never deliver them before Client enables capture.
+  void armLocalStart();
+  void setOutputPercent(uint8_t percent);
+  struct PipelineStats {
+    uint32_t encodeUs, decodeUs, inputDrops, outputDrops, errors, staged, sent, played;
+  };
+  PipelineStats pipelineStats() const;
   void play(const xiaozhi::AudioFrame& frame) override;
   void play(xiaozhi::AudioFrame&& frame) override;
   void play(const xiaozhi::AudioFrameView& frame) override;

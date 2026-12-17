@@ -1,5 +1,15 @@
 Xiaozhi	KEYWORD1
 Client	KEYWORD1
+Assistant	KEYWORD1
+AssistantConfig	KEYWORD1
+PerformanceProfile	KEYWORD1
+transportFor	KEYWORD2
+tuneAudio	KEYWORD2
+tuneAssistant	KEYWORD2
+armLocalStart	KEYWORD2
+setOutputPercent	KEYWORD2
+pipelineStats	KEYWORD2
+ClientRuntime	KEYWORD1
 ArduinoWebSocketTransport	KEYWORD1
 McpServer	KEYWORD1
 Protocol	KEYWORD1

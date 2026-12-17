@@ -77,6 +77,11 @@ struct ClientRuntimeConfig {
     // Measures urgent controls, bounded commands, Client::loop(), RX dispatch,
     // and snapshots in one service turn; the subsequent task wait is excluded.
     uint32_t maximum_service_cycle_us = 5000;
+    // Notification metadata is bounded separately and allocated only when
+    // used. It does not inflate every ordinary STT/TTS event pool slot.
+    size_t maximum_notification_url_bytes = 2048;
+    size_t maximum_notification_subtitles = 16;
+    size_t maximum_notification_text_bytes = 4096;
 };
 
 struct ClientRuntimeStats {

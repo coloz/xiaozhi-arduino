@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -27,8 +29,11 @@ public:
 
 private:
     mutable std::mutex mutex_;
-    State state_ = State::Unknown;
-    std::vector<std::pair<int, Listener>> listeners_;
+    using ListenerList = std::vector<std::pair<int, Listener>>;
+    std::atomic<State> state_{State::Unknown};
+    // Registration is infrequent; publish an immutable snapshot there so
+    // transitions need no heap allocation or std::function copy.
+    std::shared_ptr<const ListenerList> listeners_;
     int next_listener_id_ = 1;
 };
 

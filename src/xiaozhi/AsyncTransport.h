@@ -52,6 +52,12 @@ struct AsyncTransportConfig {
     // large network/TLS stack in PSRAM, preserving scarce internal SRAM for
     // mbedTLS handshake allocations. A board without PSRAM must leave it false.
     bool task_stack_in_psram = false;
+    // Bounded catch-up. Recheck control before each extra audio frame.
+    uint8_t maximum_audio_sends_per_cycle = 1;
+    uint32_t audio_burst_budget_us = 4000;
+    // Keep preallocated audio payloads out of scarce internal TLS memory.
+    // Fall back to the normal heap on targets without available PSRAM.
+    bool prefer_psram_payloads = false;
 };
 
 struct AsyncTransportStats {

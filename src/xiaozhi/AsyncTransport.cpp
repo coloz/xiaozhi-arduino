@@ -11,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <new>
 #include <string>
@@ -89,8 +90,16 @@ private:
 // Arduino toolchain disables C++ exceptions. All copies reuse this storage.
 class PayloadBuffer {
 public:
-    bool reserve(size_t capacity) {
-        storage_.reset(new (std::nothrow) uint8_t[capacity]);
+    bool reserve(size_t capacity, bool prefer_psram) {
+        void* bytes = nullptr;
+#if defined(ESP_PLATFORM)
+        if (prefer_psram) {
+            bytes = heap_caps_malloc(capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
+#else
+        (void)prefer_psram;
+#endif
+        storage_.reset(static_cast<uint8_t*>(bytes ? bytes : std::malloc(capacity)));
         return storage_ != nullptr;
     }
 
@@ -106,7 +115,10 @@ public:
     size_t size() const { return size_; }
 
 private:
-    std::unique_ptr<uint8_t[]> storage_;
+    struct FreeBytes {
+        void operator()(uint8_t* data) const { std::free(data); }
+    };
+    std::unique_ptr<uint8_t[], FreeBytes> storage_;
     size_t size_ = 0;
 };
 
@@ -119,7 +131,7 @@ struct PayloadSlot {
 template <typename T>
 class FixedSlotPool {
 public:
-    bool initialize(uint8_t capacity, size_t reserve_bytes) {
+    bool initialize(uint8_t capacity, size_t reserve_bytes, bool prefer_psram = false) {
         reset();
         if (capacity == 0 || capacity > 32) {
             return false;
@@ -130,7 +142,7 @@ public:
         }
         capacity_ = capacity;
         for (uint8_t index = 0; index < capacity_; ++index) {
-            if (!slots_[index].bytes.reserve(reserve_bytes)) {
+            if (!slots_[index].bytes.reserve(reserve_bytes, prefer_psram)) {
                 reset();
                 return false;
             }
@@ -519,6 +531,9 @@ private:
                config_.transmit_audio_pool_depth > 0 &&
                config_.transmit_audio_pool_depth <= 32 &&
                config_.maximum_control_sends_per_cycle > 0 &&
+               config_.maximum_audio_sends_per_cycle > 0 &&
+               config_.maximum_audio_sends_per_cycle <= 8 &&
+               config_.audio_burst_budget_us > 0 &&
                config_.maximum_events_per_loop > 0 &&
                config_.maximum_text_bytes > 0 &&
                config_.maximum_text_bytes <= 16384 &&
@@ -558,14 +573,16 @@ private:
             !receive_text_pool_.initialize(config_.receive_text_pool_depth,
                                            limits_.maximum_text_frame_bytes) ||
             !receive_binary_pool_.initialize(config_.receive_binary_pool_depth,
-                                             limits_.maximum_binary_frame_bytes) ||
+                                             limits_.maximum_binary_frame_bytes,
+                                             config_.prefer_psram_payloads) ||
             !receive_error_pool_.initialize(config_.receive_error_pool_depth,
                                             config_.maximum_error_bytes) ||
             !transmit_control_pool_.initialize(
                 config_.transmit_control_pool_depth,
                 limits_.maximum_text_frame_bytes) ||
             !transmit_audio_pool_.initialize(config_.transmit_audio_pool_depth,
-                                             limits_.maximum_binary_frame_bytes)) {
+                                             limits_.maximum_binary_frame_bytes,
+                                             config_.prefer_psram_payloads)) {
             releaseResources();
             return false;
         }
@@ -922,8 +939,13 @@ private:
             }
         }
 
-        TransmitMessage audio;
-        if (xQueueReceive(audio_tx_queue_, &audio, 0) == pdTRUE) {
+        const auto burst_start = esp_timer_get_time();
+        for (uint8_t i=0; i<config_.maximum_audio_sends_per_cycle; ++i) {
+            if (i && (uxQueueMessagesWaiting(control_tx_queue_) ||
+                      !workerSessionCurrent() ||
+                      esp_timer_get_time()-burst_start >= config_.audio_burst_budget_us)) break;
+            TransmitMessage audio;
+            if (xQueueReceive(audio_tx_queue_, &audio, 0) != pdTRUE) break;
             if (audio.generation == worker_generation_ && workerSessionCurrent()) {
                 PayloadSlot& slot = transmit_audio_pool_.at(audio.payload_slot);
                 const int64_t started_us = esp_timer_get_time();
@@ -937,6 +959,7 @@ private:
                 }
             }
             transmit_audio_pool_.release(audio.payload_slot);
+            if (failed) return;
         }
     }
 

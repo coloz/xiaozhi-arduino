@@ -1,4 +1,5 @@
 #include "McpServer.h"
+#include "Protocol.h"
 
 #include <ArduinoJson.h>
 
@@ -31,9 +32,8 @@ McpProperty makeProperty(const std::string& name, McpPropertyType type) {
     return property;
 }
 
-const McpValue* findValue(
-    const std::vector<std::pair<std::string, McpValue>>& values,
-    const std::string& name) {
+const McpValue* findValue(const std::vector<std::pair<std::string, McpValue>>& values,
+                          const std::string& name) {
     for (const auto& item : values) {
         if (item.first == name) {
             return &item.second;
@@ -119,25 +119,46 @@ void setRpcId(JsonObject document, const RpcId& id) {
     }
 }
 
-void makeRpcError(const RpcId& id, int32_t code, const std::string& message,
-                  std::string& response) {
+void serializeResponse(JsonDocument& document, std::string& response) {
+    response.clear();
+    if (!document.overflowed()) {
+        response.reserve(measureJson(document));
+        serializeJson(document, response);
+    }
+}
+
+void makeRpcError(const RpcId& id, int32_t code, const std::string& message, std::string& response,
+                  size_t maximum_bytes = 16384) {
     JsonDocument document;
     document["jsonrpc"] = "2.0";
     setRpcId(document.as<JsonObject>(), id);
     JsonObject error = document["error"].to<JsonObject>();
     error["code"] = code;
     error["message"] = message;
-    response.clear();
-    serializeJson(document, response);
-}
-
-void makeRpcResult(const RpcId& id, JsonVariantConst result, std::string& response) {
-    JsonDocument document;
-    document["jsonrpc"] = "2.0";
-    setRpcId(document.as<JsonObject>(), id);
-    document["result"].set(result);
-    response.clear();
-    serializeJson(document, response);
+    if (measureJson(document) > maximum_bytes) {
+        // Keep the request id intact and bound the diagnostic, including JSON
+        // escaping. The minimum envelope is checked before dispatching a call.
+        size_t lower = 0;
+        size_t upper = message.size();
+        while (lower < upper) {
+            const size_t middle = lower + (upper - lower + 1) / 2;
+            error["message"] = message.substr(0, middle);
+            if (measureJson(document) <= maximum_bytes) {
+                lower = middle;
+            } else {
+                upper = middle - 1;
+            }
+        }
+        while (lower < message.size() && lower != 0 &&
+               (static_cast<unsigned char>(message[lower]) & 0xc0U) == 0x80U) {
+            --lower;
+        }
+        error["message"] = message.substr(0, lower);
+    }
+    serializeResponse(document, response);
+    if (response.size() > maximum_bytes) {
+        response.clear();
+    }
 }
 
 void addPropertySchema(JsonObject destination, const McpProperty& property) {
@@ -162,6 +183,9 @@ void addPropertySchema(JsonObject destination, const McpProperty& property) {
             destination["type"] = "string";
             if (property.has_default) {
                 destination["default"] = std::get<std::string>(property.default_value);
+            }
+            if (property.has_max_length) {
+                destination["maxLength"] = property.maximum_length;
             }
             break;
     }
@@ -192,12 +216,12 @@ void addToolSchema(JsonObject destination, const McpTool& tool) {
 }
 
 bool parseArguments(const McpTool& tool, JsonObjectConst input,
-                    std::vector<std::pair<std::string, McpValue>>& output,
-                    std::string& error) {
+                    std::vector<std::pair<std::string, McpValue>>& output, std::string& error) {
     output.clear();
+    output.reserve(tool.properties.size());
     for (const auto& property : tool.properties) {
         JsonVariantConst value = input[property.name];
-        if (value.isNull()) {
+        if (value.isUnbound()) {
             if (property.has_default) {
                 output.emplace_back(property.name, property.default_value);
                 continue;
@@ -231,23 +255,25 @@ bool parseArguments(const McpTool& tool, JsonObjectConst input,
                 output.emplace_back(property.name, integer);
                 break;
             }
-            case McpPropertyType::String:
-                {
+            case McpPropertyType::String: {
                 std::string string;
-                if (!copyJsonString(value, string)) {
-                    error = "Argument is not a string: " + property.name;
+                if (!copyJsonString(value, string,
+                                    property.has_max_length ? property.maximum_length
+                                                            : std::numeric_limits<size_t>::max())) {
+                    error =
+                        "Argument is not a string or exceeds its maximum length: " + property.name;
                     return false;
                 }
                 output.emplace_back(property.name, std::move(string));
                 break;
-                }
+            }
         }
     }
     error.clear();
     return true;
 }
 
-bool makeCallResult(const McpResult& result, JsonDocument& output, std::string& error) {
+bool makeCallResult(const McpResult& result, JsonObject output, std::string& error) {
     JsonArray content = output["content"].to<JsonArray>();
     JsonObject item = content.add<JsonObject>();
     item["type"] = "text";
@@ -263,9 +289,8 @@ bool makeCallResult(const McpResult& result, JsonDocument& output, std::string& 
             break;
         case McpResult::Kind::Json: {
             JsonDocument json;
-            const DeserializationError json_error = deserializeJson(json, result.stringValue());
-            if (json_error) {
-                error = std::string("tool returned invalid JSON: ") + json_error.c_str();
+            if (!Protocol::parseJson(reinterpret_cast<const uint8_t*>(result.stringValue().data()),
+                                     result.stringValue().size(), json, error)) {
                 return false;
             }
             std::string serialized;
@@ -297,8 +322,7 @@ McpProperty McpProperty::Integer(const std::string& name) {
     return makeProperty(name, McpPropertyType::Integer);
 }
 
-McpProperty McpProperty::Integer(const std::string& name, int32_t minimum,
-                                 int32_t maximum) {
+McpProperty McpProperty::Integer(const std::string& name, int32_t minimum, int32_t maximum) {
     McpProperty property = Integer(name);
     property.has_range = true;
     property.minimum = minimum;
@@ -306,8 +330,8 @@ McpProperty McpProperty::Integer(const std::string& name, int32_t minimum,
     return property;
 }
 
-McpProperty McpProperty::Integer(const std::string& name, int32_t default_value,
-                                 int32_t minimum, int32_t maximum) {
+McpProperty McpProperty::Integer(const std::string& name, int32_t default_value, int32_t minimum,
+                                 int32_t maximum) {
     McpProperty property = Integer(name, minimum, maximum);
     property.required = false;
     property.has_default = true;
@@ -319,13 +343,18 @@ McpProperty McpProperty::String(const std::string& name) {
     return makeProperty(name, McpPropertyType::String);
 }
 
-McpProperty McpProperty::String(const std::string& name,
-                                const std::string& default_value) {
+McpProperty McpProperty::String(const std::string& name, const std::string& default_value) {
     McpProperty property = String(name);
     property.required = false;
     property.has_default = true;
     property.default_value = default_value;
     return property;
+}
+
+McpProperty& McpProperty::setMaxLength(size_t bytes) {
+    has_max_length = true;
+    maximum_length = bytes;
+    return *this;
 }
 
 bool McpArguments::contains(const std::string& name) const {
@@ -394,7 +423,7 @@ McpResult McpResult::Error(const std::string& message) {
 }
 
 McpServer::McpServer(std::string server_name, std::string server_version)
-    : server_name_("xiaozhi-arduino"), server_version_("2.4.0") {
+    : server_name_("xiaozhi-arduino"), server_version_("2.7.1") {
     setServerInfo(server_name, server_version);
 }
 
@@ -420,12 +449,22 @@ bool McpServer::addTool(McpTool tool, std::string* error) {
         return false;
     }
     if (std::any_of(tools_.begin(), tools_.end(),
-                    [&tool](const McpTool& existing) { return existing.name == tool.name; })) {
+                    [&tool](const auto& existing) { return existing->name == tool.name; })) {
         setError(error, "tool already exists: " + tool.name);
         return false;
     }
     for (size_t index = 0; index < tool.properties.size(); ++index) {
         const McpProperty& property = tool.properties[index];
+        if (property.type != McpPropertyType::Boolean &&
+            property.type != McpPropertyType::Integer && property.type != McpPropertyType::String) {
+            setError(error, "invalid property type: " + property.name);
+            return false;
+        }
+        if (property.has_max_length &&
+            (property.type != McpPropertyType::String || property.maximum_length > 16384)) {
+            setError(error, "max length requires a string property and must be <= 16384");
+            return false;
+        }
         if (!validName(property.name, 64)) {
             setError(error, "invalid property name: " + property.name);
             return false;
@@ -454,13 +493,12 @@ bool McpServer::addTool(McpTool tool, std::string* error) {
             }
         }
         if (property.has_default) {
-            const bool correct_type =
-                (property.type == McpPropertyType::Boolean &&
-                 std::holds_alternative<bool>(property.default_value)) ||
-                (property.type == McpPropertyType::Integer &&
-                 std::holds_alternative<int32_t>(property.default_value)) ||
-                (property.type == McpPropertyType::String &&
-                 std::holds_alternative<std::string>(property.default_value));
+            const bool correct_type = (property.type == McpPropertyType::Boolean &&
+                                       std::holds_alternative<bool>(property.default_value)) ||
+                                      (property.type == McpPropertyType::Integer &&
+                                       std::holds_alternative<int32_t>(property.default_value)) ||
+                                      (property.type == McpPropertyType::String &&
+                                       std::holds_alternative<std::string>(property.default_value));
             if (!correct_type) {
                 setError(error, "property default type mismatch: " + property.name);
                 return false;
@@ -470,18 +508,22 @@ bool McpServer::addTool(McpTool tool, std::string* error) {
                 setError(error, "string default exceeds 1024 bytes: " + property.name);
                 return false;
             }
+            if (property.type == McpPropertyType::String && property.has_max_length &&
+                std::get<std::string>(property.default_value).size() > property.maximum_length) {
+                setError(error, "string default exceeds its maximum length: " + property.name);
+                return false;
+            }
         }
     }
 
-    tools_.push_back(std::move(tool));
+    tools_.push_back(std::make_shared<const McpTool>(std::move(tool)));
     setError(error, "");
     return true;
 }
 
 bool McpServer::removeTool(const std::string& name) {
-    const auto iterator =
-        std::find_if(tools_.begin(), tools_.end(),
-                     [&name](const McpTool& tool) { return tool.name == name; });
+    const auto iterator = std::find_if(tools_.begin(), tools_.end(),
+                                       [&name](const auto& tool) { return tool->name == name; });
     if (iterator == tools_.end()) {
         return false;
     }
@@ -489,13 +531,11 @@ bool McpServer::removeTool(const std::string& name) {
     return true;
 }
 
-void McpServer::clearTools() {
-    tools_.clear();
-}
+void McpServer::clearTools() { tools_.clear(); }
 
 void McpServer::setServerInfo(const std::string& name, const std::string& version) {
     server_name_ = name.empty() ? "xiaozhi-arduino" : name.substr(0, 128);
-    server_version_ = version.empty() ? "2.4.0" : version.substr(0, 32);
+    server_version_ = version.empty() ? "2.7.1" : version.substr(0, 32);
 }
 
 void McpServer::setMaxResponseBytes(size_t bytes) {
@@ -504,6 +544,10 @@ void McpServer::setMaxResponseBytes(size_t bytes) {
 
 void McpServer::setUserToolAuthorizer(McpUserToolAuthorizer authorizer) {
     user_tool_authorizer_ = std::move(authorizer);
+}
+
+void McpServer::setCapabilitiesHandler(McpCapabilitiesHandler handler) {
+    capabilities_handler_ = std::move(handler);
 }
 
 bool McpServer::handle(const uint8_t* data, size_t size, std::string& response,
@@ -519,14 +563,13 @@ bool McpServer::handle(const uint8_t* data, size_t size, std::string& response,
     }
 
     JsonDocument request;
-    const DeserializationError json_error = deserializeJson(request, data, size);
-    if (json_error) {
-        makeRpcError({}, kParseError, "Parse error", response);
+    if (!Protocol::parseJson(data, size, request, error)) {
+        makeRpcError({}, kParseError, "Parse error", response, max_response_bytes_);
         error.clear();
         return true;
     }
     if (!request.is<JsonObject>()) {
-        makeRpcError({}, kInvalidRequest, "Invalid Request", response);
+        makeRpcError({}, kInvalidRequest, "Invalid Request", response, max_response_bytes_);
         error.clear();
         return true;
     }
@@ -534,9 +577,11 @@ bool McpServer::handle(const uint8_t* data, size_t size, std::string& response,
     return handle(request.as<JsonObjectConst>(), response, error);
 }
 
-bool McpServer::handle(JsonObjectConst root, std::string& response,
-                       std::string& error) const {
+bool McpServer::handle(JsonObjectConst root, std::string& response, std::string& error) const {
     response.clear();
+    const auto reply_error = [&](const RpcId& id, int32_t code, const std::string& message) {
+        makeRpcError(id, code, message, response, max_response_bytes_);
+    };
     if (measureJson(root) > max_response_bytes_) {
         error = "MCP request exceeds the configured size limit";
         return false;
@@ -545,7 +590,7 @@ bool McpServer::handle(JsonObjectConst root, std::string& response,
     std::string method;
     if (!copyJsonString(root["jsonrpc"], jsonrpc, 3) || jsonrpc != "2.0" ||
         !copyJsonString(root["method"], method, 128) || method.empty()) {
-        makeRpcError({}, kInvalidRequest, "Invalid Request", response);
+        reply_error({}, kInvalidRequest, "Invalid Request");
         error.clear();
         return true;
     }
@@ -558,48 +603,75 @@ bool McpServer::handle(JsonObjectConst root, std::string& response,
     }
     RpcId id;
     if (!parseRpcId(id_value, id)) {
-        makeRpcError({}, kInvalidRequest, "Invalid Request", response);
+        reply_error({}, kInvalidRequest, "Invalid Request");
         error.clear();
         return true;
     }
+    JsonDocument document;
+    document["jsonrpc"] = "2.0";
+    setRpcId(document.as<JsonObject>(), id);
+    JsonObject result = document["result"].to<JsonObject>();
+    // Even a minimal error must preserve its id and remain within the limit.
+    // Reject an id too expensive to echo before invoking any tool side effect.
+    constexpr size_t kErrorEnvelopeExtraBytes =
+        sizeof(",\"error\":{\"code\":-32603,\"message\":\"\"}") - sizeof(",\"result\":{}");
+    if (measureJson(document) + kErrorEnvelopeExtraBytes > max_response_bytes_) {
+        error = "MCP request id exceeds the response size limit";
+        return false;
+    }
     JsonVariantConst params_value = root["params"];
-    if (!params_value.isNull() && !params_value.is<JsonObjectConst>()) {
-        makeRpcError(id, kInvalidParams, "Invalid params", response);
+    if (!params_value.isUnbound() && !params_value.is<JsonObjectConst>()) {
+        reply_error(id, kInvalidParams, "Invalid params");
         error.clear();
         return true;
     }
     JsonObjectConst params = params_value.as<JsonObjectConst>();
-
-    JsonDocument result;
     if (method == "initialize") {
+        JsonVariantConst capabilities = params["capabilities"];
+        if (!capabilities.isUnbound() && !capabilities.is<JsonObjectConst>()) {
+            reply_error(id, kInvalidParams, "Invalid capabilities");
+            error.clear();
+            return true;
+        }
+        const McpCapabilitiesHandler handler = capabilities_handler_;
+        if (handler && capabilities.is<JsonObjectConst>()) {
+            handler(capabilities.as<JsonObjectConst>());
+        }
         result["protocolVersion"] = "2024-11-05";
         result["capabilities"]["tools"].to<JsonObject>();
         result["serverInfo"]["name"] = server_name_;
         result["serverInfo"]["version"] = server_version_;
-        makeRpcResult(id, result.as<JsonVariantConst>(), response);
+        serializeResponse(document, response);
+    } else if (method == "ping") {
+        serializeResponse(document, response);
     } else if (method == "tools/list") {
         std::string cursor;
         bool with_user_tools = false;
         if (!params.isNull()) {
-            if (params["cursor"].is<const char*>()) {
+            if (!params["cursor"].isUnbound()) {
                 if (!copyJsonString(params["cursor"], cursor, 128)) {
-                    makeRpcError(id, kInvalidParams, "Invalid cursor", response);
+                    reply_error(id, kInvalidParams, "Invalid cursor");
                     error.clear();
                     return true;
                 }
             }
-            if (params["withUserTools"].is<bool>()) {
+            if (!params["withUserTools"].isUnbound()) {
+                if (!params["withUserTools"].is<bool>()) {
+                    reply_error(id, kInvalidParams, "Invalid withUserTools");
+                    error.clear();
+                    return true;
+                }
                 with_user_tools = params["withUserTools"].as<bool>();
             }
         }
 
         size_t start = 0;
         if (!cursor.empty()) {
-            const auto found = std::find_if(
-                tools_.begin(), tools_.end(),
-                [&cursor](const McpTool& tool) { return tool.name == cursor; });
+            const auto found =
+                std::find_if(tools_.begin(), tools_.end(),
+                             [&cursor](const auto& tool) { return tool->name == cursor; });
             if (found == tools_.end()) {
-                makeRpcError(id, kInvalidParams, "Unknown cursor: " + cursor, response);
+                reply_error(id, kInvalidParams, "Unknown cursor: " + cursor);
                 error.clear();
                 return true;
             }
@@ -608,24 +680,29 @@ bool McpServer::handle(JsonObjectConst root, std::string& response,
 
         JsonArray list = result["tools"].to<JsonArray>();
         for (size_t index = start; index < tools_.size(); ++index) {
-            const McpTool& tool = tools_[index];
+            const McpTool& tool = *tools_[index];
             if (!with_user_tools && tool.user_only) {
                 continue;
             }
             JsonObject schema = list.add<JsonObject>();
             addToolSchema(schema, tool);
 
-            JsonDocument candidate;
-            candidate["jsonrpc"] = "2.0";
-            setRpcId(candidate.as<JsonObject>(), id);
-            candidate["result"].set(result.as<JsonVariantConst>());
-            std::string serialized;
-            serializeJson(candidate, serialized);
-            if (serialized.size() > max_response_bytes_) {
+            size_t next = index + 1;
+            while (next < tools_.size() && !with_user_tools && tools_[next]->user_only) {
+                ++next;
+            }
+            if (next < tools_.size()) {
+                result["nextCursor"] = tools_[next]->name;
+            } else {
+                result.remove("nextCursor");
+            }
+            // Include the RPC envelope and actual next cursor. Measuring the
+            // existing DOM avoids repeatedly cloning/serializing the full page.
+            if (document.overflowed() || measureJson(document) > max_response_bytes_) {
                 list.remove(list.size() - 1);
                 if (list.size() == 0) {
-                    makeRpcError(id, kInternalError,
-                                 "Tool schema exceeds the MCP response size limit", response);
+                    reply_error(id, kInternalError,
+                                "Tool schema exceeds the MCP response size limit");
                     error.clear();
                     return true;
                 }
@@ -633,66 +710,68 @@ bool McpServer::handle(JsonObjectConst root, std::string& response,
                 break;
             }
         }
-        makeRpcResult(id, result.as<JsonVariantConst>(), response);
+        serializeResponse(document, response);
     } else if (method == "tools/call") {
         std::string tool_name;
         if (params.isNull() || !copyJsonString(params["name"], tool_name, 128) ||
             tool_name.empty()) {
-            makeRpcError(id, kInvalidParams, "Missing tool name", response);
+            reply_error(id, kInvalidParams, "Missing tool name");
             error.clear();
             return true;
         }
-        const auto found = std::find_if(
-            tools_.begin(), tools_.end(),
-            [&tool_name](const McpTool& tool) { return tool.name == tool_name; });
+        const auto found =
+            std::find_if(tools_.begin(), tools_.end(),
+                         [&tool_name](const auto& tool) { return tool->name == tool_name; });
         if (found == tools_.end()) {
-            makeRpcError(id, kInvalidParams, "Unknown tool: " + tool_name, response);
+            reply_error(id, kInvalidParams, "Unknown tool: " + tool_name);
             error.clear();
             return true;
         }
-        const McpTool tool = *found;
+        const std::shared_ptr<const McpTool> tool = *found;
         const McpUserToolAuthorizer authorizer = user_tool_authorizer_;
-        if (tool.user_only && (!authorizer || !authorizer(tool.name))) {
-            makeRpcError(id, kUserAuthorizationRequired,
-                         "User authorization required: " + tool.name, response);
+        if (tool->user_only && (!authorizer || !authorizer(tool->name))) {
+            reply_error(id, kUserAuthorizationRequired,
+                        "User authorization required: " + tool->name);
             error.clear();
             return true;
         }
         JsonVariantConst arguments_value = params["arguments"];
-        if (!arguments_value.isNull() && !arguments_value.is<JsonObjectConst>()) {
-            makeRpcError(id, kInvalidParams, "Invalid arguments", response);
+        if (!arguments_value.isUnbound() && !arguments_value.is<JsonObjectConst>()) {
+            reply_error(id, kInvalidParams, "Invalid arguments");
             error.clear();
             return true;
         }
         JsonObjectConst arguments_json = arguments_value.as<JsonObjectConst>();
         McpArguments arguments;
         std::string argument_error;
-        if (!parseArguments(tool, arguments_json, arguments.values_, argument_error)) {
-            makeRpcError(id, kInvalidParams, argument_error, response);
+        if (!parseArguments(*tool, arguments_json, arguments.values_, argument_error)) {
+            reply_error(id, kInvalidParams, argument_error);
             error.clear();
             return true;
         }
 
-        const McpResult call_result = tool.handler(arguments);
+        const McpResult call_result = tool->handler(arguments);
         if (call_result.stringValue().size() > max_response_bytes_) {
-            makeRpcError(id, kInternalError, "Tool result exceeds the MCP response size limit",
-                         response);
+            reply_error(id, kInternalError, "Tool result exceeds the MCP response size limit");
             error.clear();
             return true;
         }
         std::string result_error;
         if (!makeCallResult(call_result, result, result_error)) {
-            makeRpcError(id, kInternalError, result_error, response);
+            reply_error(id, kInternalError, result_error);
         } else {
-            makeRpcResult(id, result.as<JsonVariantConst>(), response);
+            serializeResponse(document, response);
         }
     } else {
-        makeRpcError(id, kMethodNotFound, "Method not implemented: " + method, response);
+        reply_error(id, kMethodNotFound, "Method not implemented: " + method);
     }
 
     if (response.size() > max_response_bytes_) {
-        makeRpcError(id, kInternalError, "MCP response exceeds the configured size limit",
-                     response);
+        reply_error(id, kInternalError, "MCP response exceeds the configured size limit");
+    }
+    if (response.empty()) {
+        error = "failed to allocate or serialize MCP response";
+        return false;
     }
     error.clear();
     return true;

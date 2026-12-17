@@ -22,6 +22,8 @@ enum class State : uint8_t {
     Activating,
     AudioTesting,
     FatalError,
+    // Optional notification-player extensions; appended to preserve enum IDs.
+    Notifying,
 };
 
 enum class ListeningMode : uint8_t {
@@ -59,6 +61,7 @@ enum class EventType : uint8_t {
     Custom,
     RebootRequested,
     UnknownMessage,
+    Notification,
 };
 
 struct AudioFormat {
@@ -88,6 +91,11 @@ struct AudioFrameMeta {
     size_t opus_bytes = 0;
 };
 
+struct NotificationSubtitle {
+    uint32_t start_ms = 0;
+    std::string text;
+};
+
 struct Event {
     EventType type = EventType::UnknownMessage;
     std::string text;
@@ -99,6 +107,10 @@ struct Event {
     std::string json;
     // Kept after the original fields so existing aggregate initialization remains valid.
     Emotion emotion_type = Emotion::Unknown;
+    // notify is delivered to an application HTTP/Ogg playback extension. Core
+    // voice streaming does not fetch this URL or claim glyph_push support.
+    std::string audio_url;
+    std::vector<NotificationSubtitle> subtitles;
 };
 
 struct ClientConfig {
@@ -106,7 +118,7 @@ struct ClientConfig {
     std::string authorization;
     std::string device_id;
     std::string client_id;
-    std::string user_agent = "xiaozhi-arduino/2.4.0";
+    std::string user_agent = "xiaozhi-arduino/2.7.1";
 
     uint8_t protocol_version = 1;
     AudioFormat input_audio;
@@ -126,6 +138,14 @@ struct ClientConfig {
     // available through Event without copying the full protocol envelope.
     bool include_raw_event_json = false;
     size_t maximum_raw_event_json_bytes = 2048;
+    size_t maximum_notification_subtitles = 16;
+    size_t maximum_notification_text_bytes = 4096;
+    // Opt in only with an active local echo canceller on the uplink path.
+    // This does not request server echo cancellation or require wire timestamps.
+    bool enable_device_aec = false;
+    bool realtimeVoice() const {
+        return enable_voice_barge_in && (enable_device_aec || enable_server_aec);
+    }
 };
 
 struct Callbacks {
@@ -166,6 +186,8 @@ inline const char* stateName(State state) {
             return "audio_testing";
         case State::FatalError:
             return "fatal_error";
+        case State::Notifying:
+            return "notifying";
     }
     return "invalid_state";
 }

@@ -29,6 +29,19 @@ bool getString(JsonObjectConst object, const char* key, std::string& output) {
     return true;
 }
 
+bool validNotificationUrl(const std::string& url) {
+    const size_t authority_start = url.rfind("https://", 0) == 0 ? 8U
+                                   : url.rfind("http://", 0) == 0 ? 7U : 0U;
+    if (authority_start == 0 || url.size() <= authority_start || url.size() > 2048 ||
+        std::any_of(url.begin(), url.end(),
+                    [](unsigned char c) { return c <= 0x20 || c == 0x7f; })) {
+        return false;
+    }
+    const size_t authority_end = url.find_first_of("/?#", authority_start);
+    return authority_end != authority_start &&
+           url.find('@', authority_start) >= authority_end;
+}
+
 }  // namespace
 
 Client::Client(Transport& transport, Clock* clock)
@@ -62,7 +75,12 @@ bool Client::beginOwned(ClientConfig&& config, Callbacks callbacks) {
     }
 
     std::string error;
-    if (!Protocol::validateConfig(config, error)) {
+    if (!Protocol::validateConfig(config, error) ||
+        config.maximum_notification_subtitles > 64 ||
+        config.maximum_notification_text_bytes > 16384) {
+        if (error.empty()) {
+            error = "notification limits exceed the configured bounds";
+        }
         callbacks_ = std::move(callbacks);
         reportError(ErrorCode::InvalidConfiguration, error);
         return false;
@@ -185,6 +203,15 @@ void Client::end() {
 void Client::loop() {
     DispatchScope dispatch(*this);
     if (user_callback_depth_ != 0 || !begun_ || end_requested_) {
+        return;
+    }
+    // A queued asynchronous connect may never dispatch on_open. Bound that
+    // wait separately from server hello, even across repeated socket retries.
+    if (state_machine_.state() == State::Connecting && !awaiting_hello_ &&
+        transport_.asynchronous() &&
+        clock_.nowMs() - handshake_started_ms_ >= config_.handshake_timeout_ms) {
+        reportError(ErrorCode::HandshakeTimeout, "timed out opening the transport");
+        if (!end_requested_) closeSession();
         return;
     }
     // Give bounded uplink work the first timeslice. ArduinoWebsockets::poll()
@@ -347,8 +374,7 @@ bool Client::toggleChat() {
     }
     switch (state_machine_.state()) {
         case State::Idle:
-            return startListening(config_.enable_server_aec &&
-                                           config_.enable_voice_barge_in
+            return startListening(config_.realtimeVoice()
                                        ? ListeningMode::Realtime
                                        : ListeningMode::AutoStop);
         case State::Speaking:
@@ -410,8 +436,7 @@ bool Client::wakeWordDetected(const std::string& wake_word) {
         return true;
     }
     if (current == State::Idle) {
-        return startListening(config_.enable_server_aec &&
-                                      config_.enable_voice_barge_in
+        return startListening(config_.realtimeVoice()
                                   ? ListeningMode::Realtime
                                   : ListeningMode::AutoStop);
     }
@@ -591,7 +616,8 @@ bool Client::setPlaybackMuted(bool muted) {
 
 uint32_t Client::nextProtocolDeadlineMs() const {
     uint64_t deadline_ms = 0;
-    if (awaiting_hello_) {
+    if (awaiting_hello_ ||
+        (state_machine_.state() == State::Connecting && transport_.asynchronous())) {
         deadline_ms = handshake_started_ms_ + config_.handshake_timeout_ms;
     }
     if (session_ready_ && last_incoming_ms_ != 0) {
@@ -712,11 +738,9 @@ void Client::onTransportText(const uint8_t* data, size_t size) {
     }
 
     JsonDocument document;
-    const DeserializationError json_error = deserializeJson(document, data, size);
-    if (json_error || !document.is<JsonObject>()) {
-        reportError(ErrorCode::InvalidJson,
-                    json_error ? std::string("invalid incoming JSON: ") + json_error.c_str()
-                               : "incoming JSON must be an object");
+    std::string json_error;
+    if (!Protocol::parseJsonObject(data, size, document, json_error)) {
+        reportError(ErrorCode::InvalidJson, json_error);
         return;
     }
     JsonObjectConst root = document.as<JsonObjectConst>();
@@ -784,7 +808,45 @@ void Client::onTransportText(const uint8_t* data, size_t size) {
     }
     last_incoming_ms_ = clock_.nowMs();
 
-    if (type == "tts") {
+    if (type == "notify") {
+        Event event;
+        event.type = EventType::Notification;
+        if (!getString(root, "audio_url", event.audio_url) ||
+            !validNotificationUrl(event.audio_url)) {
+            reportError(ErrorCode::InvalidMessage, "notify requires a valid HTTP(S) audio_url");
+            return;
+        }
+        JsonVariantConst subtitles = root["subtitles"];
+        if (!subtitles.isUnbound() && !subtitles.is<JsonArrayConst>()) {
+            reportError(ErrorCode::InvalidMessage, "notify subtitles must be an array");
+            return;
+        }
+        const JsonArrayConst array = subtitles.as<JsonArrayConst>();
+        if (array.size() > config_.maximum_notification_subtitles) {
+            reportError(ErrorCode::InvalidMessage, "notify has too many subtitles");
+            return;
+        }
+        event.subtitles.reserve(array.size());
+        size_t text_bytes = 0;
+        for (JsonVariantConst item : array) {
+            NotificationSubtitle subtitle;
+            if (!item.is<JsonObjectConst>() || !item["start_ms"].is<uint32_t>() ||
+                !getString(item.as<JsonObjectConst>(), "text", subtitle.text) ||
+                subtitle.text.size() > config_.maximum_notification_text_bytes - text_bytes) {
+                reportError(ErrorCode::InvalidMessage, "notify contains an invalid subtitle");
+                return;
+            }
+            subtitle.start_ms = item["start_ms"].as<uint32_t>();
+            text_bytes += subtitle.text.size();
+            event.subtitles.push_back(std::move(subtitle));
+        }
+        std::stable_sort(event.subtitles.begin(), event.subtitles.end(),
+                         [](const NotificationSubtitle& a, const NotificationSubtitle& b) {
+                             return a.start_ms < b.start_ms;
+                         });
+        retainEventJson(event, data, size);
+        emitEvent(std::move(event));
+    } else if (type == "tts") {
         std::string tts_state;
         if (!getString(root, "state", tts_state)) {
             reportError(ErrorCode::InvalidMessage, "TTS message is missing state");
@@ -1045,6 +1107,8 @@ void Client::onTransportReconnecting() {
         return;
     }
 
+    const auto open_started = current == State::Connecting && !awaiting_hello_
+                                  ? handshake_started_ms_ : clock_.nowMs();
     // Preserve the desired wake/listening intent, while invalidating every
     // identifier and deferred send owned by the failed socket generation.
     std::string pending_wake_word = std::move(pending_wake_word_);
@@ -1058,6 +1122,7 @@ void Client::onTransportReconnecting() {
         state_machine_.transitionTo(State::Idle);
     }
     if (!end_requested_ && begun_ && state_machine_.state() == State::Idle) {
+        handshake_started_ms_ = open_started;
         state_machine_.transitionTo(State::Connecting);
     }
 }
@@ -1193,7 +1258,9 @@ bool Client::enterListeningOrClose() {
 }
 
 bool Client::enterListeningWhenPlaybackIdleOrClose() {
-    if (audio_port_started_ && audio_port_ != nullptr &&
+    // Keep real-time RX continuous across TTS stop and the queued DAC tail.
+    // Manual/AutoStop still defer capture until the speaker has drained.
+    if (listening_mode_ != ListeningMode::Realtime && audio_port_started_ && audio_port_ != nullptr &&
         !audio_port_->playbackIdle()) {
         // Keep capture closed until the cancelled/finished I2S write and its
         // short acoustic tail are gone. loop() resumes listening when idle.
